@@ -307,7 +307,7 @@ body.tree-resizing .note-panel.note-desktop {
     flex-shrink: 0;
     font-family: inherit;
     line-height: 1.4;
-    min-height: 22px;
+    /*min-height: 22px;*/
 }
 
 .note-category-tab:hover {
@@ -485,6 +485,7 @@ body.tree-resizing .note-panel.note-desktop {
 .note-tab {
     padding: 8px 0;
     min-width: 4em;
+    height: 24px;
     text-align: center;
     border: none;
     color: var(--faint-contrast);
@@ -504,6 +505,8 @@ body.tree-resizing .note-panel.note-desktop {
     background-color: transparent;
     border-bottom: none;
     border-radius: 0.4em 0.4em 0 0;
+    height: 23px;
+    transition: none;
 }
 
 .note-tab-active {
@@ -854,7 +857,7 @@ body.tree-resizing .note-panel.note-desktop {
 }
 
 .note-author {
-    opacity: 0.7;
+    opacity: 0.8;
 }
 
 .note-star-btn-inline {
@@ -1457,7 +1460,7 @@ body.tree-resizing .note-panel.note-desktop {
     z-index: 2;
     padding: 8px 10px;
     box-sizing: border-box;
-    opacity: 0.9;
+    opacity: 1.0;
 }
 
 .theme-dark .note-cover-text {
