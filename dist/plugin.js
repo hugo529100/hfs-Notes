@@ -1,4 +1,4 @@
-exports.version = 5.8
+exports.version = 5.9
 exports.depend = [{ "repo": "rejetto/thumbnails", "version": 4 }]
 exports.description = "A lightweight, convenient note-taking tool built into HFS with multi-tab support, real-time sync, auto-backup, pagination, TXT export, progressive loading, GIF video thumbnails, and unified temp file management."
 exports.apiRequired = 8.87
@@ -313,6 +313,7 @@ exports.init = async api => {
     const BACKUP_DIR = path.join(storage, 'backup')
     const BACKUP_STATE_FILE = path.join(BACKUP_DIR, '_backup_state.json')
     const TRASH_DIR = path.join(storage, 'trash')
+    const ACCOUNTS_DIR = path.join(storage, 'accounts')
     const TABS_MAP_FILE = path.join(TABS_DIR, '_tabs_map.json')
 
     const SPAM_DELAY = 1000
@@ -377,6 +378,7 @@ exports.init = async api => {
     await fs.mkdir(THUMB_BASE_DIR, { recursive: true }).catch(() => {})
     await fs.mkdir(TEMP_DIR, { recursive: true }).catch(() => {})
     await fs.mkdir(BACKUP_DIR, { recursive: true }).catch(() => {})
+    await fs.mkdir(ACCOUNTS_DIR, { recursive: true }).catch(() => {})
 
     // 舊版可能留下已移除的 config_tab 值（例如 manage），導向有效的分??
     {
@@ -720,6 +722,7 @@ exports.init = async api => {
     const MISSING_FILE_GRACE_MS = 10 * 60 * 1000
     const lastIndexScanAt = new Map()
     const lastIndexStats = new Map()
+    const accountWriteQueues = new Map()
     const indexReconcileLocks = new Map()
     const tabUsageCache = new Map()
     let lastStorageScanAt = 0
@@ -1199,6 +1202,70 @@ exports.init = async api => {
             if (e.code !== 'EEXIST') throw e
         }
         return dir
+    }
+
+    // ============================================
+    // 一般帳號的 note 展開／收起記錄（storage/accounts/<帳號>.json）
+    // admin 使用全域 _index.json，不建立帳號檔
+    // ============================================
+    function accountStatePath(username) {
+        const safe = encodeURIComponent(String(username || '')).slice(0, 180) || 'account'
+        return path.join(ACCOUNTS_DIR, `${safe}.json`)
+    }
+
+    async function loadAccountState(username) {
+        try {
+            const data = JSON.parse(await fs.readFile(accountStatePath(username), 'utf-8'))
+            if (!data || typeof data !== 'object') throw new Error('invalid')
+            if (!data.tabs || typeof data.tabs !== 'object') data.tabs = {}
+            return data
+        } catch {
+            return { version: 1, username, tabs: {} }
+        }
+    }
+
+    async function saveAccountState(username, data) {
+        await ensureDir(ACCOUNTS_DIR)
+        const filePath = accountStatePath(username)
+        const payload = {
+            ...data,
+            version: 1,
+            username,
+            updatedAt: new Date().toISOString()
+        }
+        const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`
+        await fs.writeFile(tmpPath, JSON.stringify(payload, null, 2), 'utf-8')
+        try {
+            await fs.rename(tmpPath, filePath)
+        } catch {
+            await fs.writeFile(filePath, JSON.stringify(payload, null, 2), 'utf-8')
+            await fs.unlink(tmpPath).catch(() => {})
+        }
+    }
+
+    function updateAccountCollapse(username, tab, ts, collapsed) {
+        const key = accountStatePath(username)
+        const previous = accountWriteQueues.get(key) || Promise.resolve()
+        const next = previous.catch(() => {}).then(async () => {
+            const state = await loadAccountState(username)
+            if (!state.tabs[tab] || typeof state.tabs[tab] !== 'object') state.tabs[tab] = {}
+            state.tabs[tab][ts] = collapsed === true
+            await saveAccountState(username, state)
+        })
+        accountWriteQueues.set(key, next)
+        return next.finally(() => {
+            if (accountWriteQueues.get(key) === next) accountWriteQueues.delete(key)
+        })
+    }
+
+    async function applyAccountCollapse(username, tab, notesMap) {
+        if (!username || isHfsAdmin(username) || !notesMap) return
+        const state = await loadAccountState(username)
+        const overrides = state.tabs && state.tabs[tab]
+        if (!overrides || typeof overrides !== 'object') return
+        for (const ts of Object.keys(notesMap)) {
+            if (typeof overrides[ts] === 'boolean') notesMap[ts].collapsed = overrides[ts]
+        }
     }
 
     function extractImageIds(content) {
@@ -2677,6 +2744,8 @@ exports.init = async api => {
 
         const hasMoreData = startIdx > 0
 
+        await applyAccountCollapse(username, tab, pageNotes)
+
         const thumbMap = {}
         for (const id of imageIds) {
             thumbMap[id] = hasThumbnail(tab, id)
@@ -3147,10 +3216,25 @@ exports.init = async api => {
         const { ts, tab } = body
 
         if (!ts || !tab) { ctx.status = 400; return }
+        if (!isAllowed(username, tab)) { ctx.status = 403; return }
 
         const note = await getNoteWithContent(tab, ts)
         if (!note) { ctx.status = 404; return }
-        if (username !== 'admin' && note.u !== username) { ctx.status = 403; return }
+
+        // admin 的展開／收起是全域狀態；一般帳號只記錄在自己的帳號檔
+        if (!isHfsAdmin(username)) {
+            const state = await loadAccountState(username)
+            const overrides = state.tabs && state.tabs[tab]
+            const current = overrides && typeof overrides[ts] === 'boolean'
+                ? overrides[ts]
+                : (note.collapsed || false)
+            const newCollapsed = !current
+            await updateAccountCollapse(username, tab, ts, newCollapsed)
+            api.notifyClient('notes', 'userCollapse', { ts, tab, collapsed: newCollapsed, username })
+            ctx.body = { collapsed: newCollapsed, scope: 'user' }
+            ctx.status = 200
+            return
+        }
 
         const newCollapsed = !(note.collapsed || false)
         await updateNoteInTab(tab, ts, {
@@ -3159,8 +3243,8 @@ exports.init = async api => {
             collapsed: newCollapsed
         })
 
-        api.notifyClient('notes', 'toggleCollapse', { ts, tab, collapsed: newCollapsed })
-        ctx.body = { collapsed: newCollapsed }
+        api.notifyClient('notes', 'toggleCollapse', { ts, tab, collapsed: newCollapsed, global: true })
+        ctx.body = { collapsed: newCollapsed, scope: 'global' }
         ctx.status = 200
     }
 
@@ -4298,7 +4382,7 @@ exports.init = async api => {
         }
         if (collapsed > 0) await saveTabIndex(tab, index)
 
-        api.notifyClient('notes', 'collapseAll', { tab })
+        api.notifyClient('notes', 'collapseAll', { tab, global: true })
         ctx.body = { ok: true, tab, collapsed, total }
         ctx.status = 200
     }

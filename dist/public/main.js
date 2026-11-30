@@ -371,6 +371,7 @@ async function uploadFile(file) {
         const inputRef = useRef(null);
         const textareaRef = useRef(null);
         const noteItemRef = useRef(null);
+        const preEditScrollRef = useRef(null);
         const videoRef = useRef(null);
         const [videoPlaying, setVideoPlaying] = useState(false);
         const [localCollapsed, setLocalCollapsed] = useState(null);
@@ -381,7 +382,9 @@ async function uploadFile(file) {
 
         const [editingTs, setEditingTs] = useState(false);
         const [savingTs, setSavingTs] = useState(false);
+        const [showDiscardConfirm, setShowDiscardConfirm] = useState(false);
         const tsInputRef = useRef(null);
+        const discardCancelRef = useRef(null);
 
         const lastTapRef = useRef(0);
         const tapTimerRef = useRef(null);
@@ -445,6 +448,24 @@ async function uploadFile(file) {
         useEffect(() => {
             setLocalCollapsed(null);
         }, [collapsed, collapseSignal]);
+
+        useEffect(() => {
+            if (!showDiscardConfirm) return;
+            const timer = setTimeout(() => discardCancelRef.current?.focus(), 0);
+            const onKeyDown = (e) => {
+                if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setShowDiscardConfirm(false);
+                    setTimeout(() => textareaRef.current?.focus(), 0);
+                }
+            };
+            document.addEventListener('keydown', onKeyDown, true);
+            return () => {
+                clearTimeout(timer);
+                document.removeEventListener('keydown', onKeyDown, true);
+            };
+        }, [showDiscardConfirm]);
 
         useEffect(() => {
             if (editing && textareaRef.current) {
@@ -518,6 +539,12 @@ async function uploadFile(file) {
 
         const loadFullContentForEdit = useCallback(async () => {
             if (isPending) return;
+            if (!preEditScrollRef.current) {
+                const scrollEl = noteItemRef.current?.closest('.note-items');
+                if (scrollEl) {
+                    preEditScrollRef.current = { el: scrollEl, top: scrollEl.scrollTop };
+                }
+            }
             let content = fullContent;
             if (content === null) {
                 setLoadingFull(true);
@@ -567,7 +594,6 @@ async function uploadFile(file) {
                         globalEditTextareaRef = textareaRef;
                         textareaRef.current.style.height = 'auto';
                         textareaRef.current.style.height = textareaRef.current.scrollHeight + 'px';
-                        textareaRef.current.scrollIntoView({ block: 'center', behavior: 'smooth' });
                     }
                 }, 50);
             }, effectiveCollapsed ? 150 : 50);
@@ -613,6 +639,12 @@ async function uploadFile(file) {
 
             if (isOwner && !currentGuest) {
                 if (globalEditingNoteTs && globalEditingNoteTs !== ts) {
+                }
+                if (!preEditScrollRef.current) {
+                    const scrollEl = noteItemRef.current?.closest('.note-items');
+                    if (scrollEl) {
+                        preEditScrollRef.current = { el: scrollEl, top: scrollEl.scrollTop };
+                    }
                 }
                 loadFullContentForEdit();
             }
@@ -675,6 +707,38 @@ async function uploadFile(file) {
             setEditingTs(false);
         }, []);
 
+        const restoreEditScroll = () => {
+            const saved = preEditScrollRef.current;
+            preEditScrollRef.current = null;
+            if (!saved || !saved.el) return;
+            const apply = () => {
+                try {
+                    const el = saved.el.isConnected ? saved.el : document.querySelector('.note-items');
+                    if (el) el.scrollTop = saved.top;
+                } catch {}
+            };
+            // 編輯模式只渲染目前 note，列表高度會暫時改變；等完整列表回來後再還原
+            requestAnimationFrame(() => {
+                apply();
+                setTimeout(apply, 120);
+                setTimeout(apply, 400);
+            });
+        };
+
+        const closeEditor = () => {
+            setShowDiscardConfirm(false);
+            setEditing(false);
+            setEditingTs(false);
+            globalEditingNoteTs = null;
+            globalEditingTab = null;
+            globalEditTextareaRef = null;
+            globalEditValue = '';
+            globalSetEditValue = null;
+            globalActiveTab = '';
+            onEditingChange?.(null);
+            restoreEditScroll();
+        };
+
         const handleSave = () => {
             const trimmed = editVal.trim();
             const doSave = async () => {
@@ -683,36 +747,33 @@ async function uploadFile(file) {
                     currentTs = await saveTs();
                 }
 
+                closeEditor();
                 if (trimmed) {
                     onEdit(currentTs, trimmed);
                     setFullContent(trimmed);
                     setIsContentFullyLoaded(true);
                 }
-
-                setEditing(false);
-                setEditingTs(false);
-                globalEditingNoteTs = null;
-                globalEditingTab = null;
-                globalEditTextareaRef = null;
-                globalEditValue = '';
-                globalSetEditValue = null;
-                globalActiveTab = '';
             };
             doSave();
         };
 
         const handleCancel = () => {
-            const doCancel = () => {
-                setEditing(false);
-                setEditingTs(false);
-                globalEditingNoteTs = null;
-                globalEditingTab = null;
-                globalEditTextareaRef = null;
-                globalEditValue = '';
-                globalSetEditValue = null;
-                globalActiveTab = '';
-            };
-            doCancel();
+            const original = fullContent !== null ? fullContent : summaryText;
+            if (editVal !== original) {
+                setShowDiscardConfirm(true);
+                return;
+            }
+            closeEditor();
+        };
+
+        const dismissDiscardConfirm = () => {
+            setShowDiscardConfirm(false);
+            setTimeout(() => textareaRef.current?.focus(), 0);
+        };
+
+        const confirmDiscard = () => {
+            setShowDiscardConfirm(false);
+            closeEditor();
         };
 
         const handleCopyAll = () => {
@@ -1418,7 +1479,40 @@ async function uploadFile(file) {
                         }
                     },
                     className: 'note-edit-input'
-                })
+                }),
+                showDiscardConfirm && (() => {
+                    const dialog = h('div', {
+                        className: 'note-confirm-overlay',
+                        onClick: dismissDiscardConfirm
+                    },
+                        h('div', {
+                            className: 'note-confirm-dialog',
+                            role: 'dialog',
+                            'aria-modal': 'true',
+                            'aria-labelledby': 'note-discard-title',
+                            onClick: (e) => e.stopPropagation()
+                        },
+                            h('h3', { id: 'note-discard-title', className: 'note-confirm-title' }, 'Close without saving?'),
+                            h('p', { className: 'note-confirm-text' }, 'Your edits will be discarded.'),
+                            h('div', { className: 'note-confirm-actions' },
+                                h('button', {
+                                    ref: discardCancelRef,
+                                    type: 'button',
+                                    className: 'note-confirm-cancel',
+                                    onClick: dismissDiscardConfirm
+                                }, 'Cancel'),
+                                h('button', {
+                                    type: 'button',
+                                    className: 'note-confirm-discard',
+                                    onClick: confirmDiscard
+                                }, 'Close without saving')
+                            )
+                        )
+                    );
+                    return HFS.ReactDOM && HFS.ReactDOM.createPortal
+                        ? HFS.ReactDOM.createPortal(dialog, document.body)
+                        : dialog;
+                })()
             );
         }
 
@@ -1656,11 +1750,9 @@ async function uploadFile(file) {
                 h('div', { className: `note-text ${isCollapsed ? 'note-text-collapsed' : ''}` },
                     isCollapsed ?
                         getPlainText(summaryText) :
-                        (loadingFull ?
+                        loadingFull ?
                             h('span', { style: { opacity: 0.5, fontStyle: 'italic' } }, 'Loading...') :
-                            (isPending ?
-                                h('span', { className: 'note-pending-text' }, 'Please wait Localizing external media...') :
-                                renderContentWithHighlight(displayContent, false)))
+                            renderContentWithHighlight(displayContent, false)
                 ),
             isCollapsed && !coverImageId && h('div', { className: 'note-collapsed-indicator' }, '\u2026'),
             showFooter && h('div', { className: 'note-footer-bar' },
@@ -1707,7 +1799,9 @@ async function uploadFile(file) {
             } catch { return ''; }
         });
         const [notes, setNotes] = useState([]);
+        const notesRef = useRef([]);
         const [collapseSignal, setCollapseSignal] = useState(0);
+        useEffect(() => { notesRef.current = notes; }, [notes]);
         const [tabCounts, setTabCounts] = useState({});
         const [isMobile, setIsMobile] = useState(false);
         const [storageWarning, setStorageWarning] = useState(false);
@@ -2043,6 +2137,8 @@ async function uploadFile(file) {
             try {
                 esRef.current = HFS.getNotifications('notes', (e, data) => {
                     if (!data) return;
+                    const currentAccount = pendingUsernameRef.current || 'Guest';
+                    const isRegularAccount = currentAccount !== 'Guest' && currentAccount !== 'admin';
 
                     if (e === 'tabsReordered') {
                         if (data.tabs && Array.isArray(data.tabs)) {
@@ -2176,14 +2272,20 @@ async function uploadFile(file) {
                             m: data.m,
                             s: data.m ? data.m.substring(0, 200) : '',
                             hasMore: data.m ? data.m.length > 200 : false,
-                            collapsed: data.collapsed,
+                            collapsed: isRegularAccount ? n.collapsed : data.collapsed,
                             _rev: Date.now()
                         } : n));
                     } else if (e === 'toggleStar') {
                         setNotes(prev => prev.map(n => n.ts === data.ts ? { ...n, starred: data.starred } : n));
                     } else if (e === 'toggleCollapse') {
+                        if (data.global === true && isRegularAccount) return;
                         setNotes(prev => prev.map(n => n.ts === data.ts ? { ...n, collapsed: data.collapsed } : n));
+                    } else if (e === 'userCollapse') {
+                        if (data.username === currentAccount) {
+                            setNotes(prev => prev.map(n => n.ts === data.ts ? { ...n, collapsed: data.collapsed } : n));
+                        }
                     } else if (e === 'collapseAll') {
+                        if (data.global === true && isRegularAccount) return;
                         if (!data.tab || data.tab === activeTabRef.current) {
                             setNotes(prev => prev.map(n => ({ ...n, collapsed: true })));
                             // 即使 note 的 collapsed 已經是 true，也強制前端清掉本地展開狀態
@@ -2886,9 +2988,9 @@ async function uploadFile(file) {
             const pendingNote = {
                 ts: pendingTs,
                 u: pendingUser,
-                m: 'Please wait Localizing external media...',
-                s: 'Please wait Localizing external media...',
-                hasMore: false,
+                m: trim,
+                s: trim.substring(0, 200),
+                hasMore: trim.length > 200,
                 starred: false,
                 collapsed: false,
                 _tab: currentTab,
@@ -2901,8 +3003,6 @@ async function uploadFile(file) {
                     listRef.current.scrollTop = listRef.current.scrollHeight;
                 }
             }, 30);
-
-            HFS.toast('Please wait Localizing external media...', 'info');
 
             const doSend = async () => {
                 try {
@@ -3011,16 +3111,20 @@ async function uploadFile(file) {
 
         const handleEdit = useCallback((ts, newText) => {
             const doEdit = async () => {
+                const previousNote = notesRef.current.find(n => n.ts === ts) || null;
                 try {
                     const sanitizedText = sanitizeText(newText);
                     if (!sanitizedText) return;
 
-                    const hasExternalUrl = /https?:\/\/\S+/i.test(sanitizedText);
-                    if (hasExternalUrl) {
-                        HFS.toast('Localizing external media...', 'info');
-                    }
-
                     shouldAutoScrollRef.current = false;
+
+                    // 先即時顯示使用者確認後的內容；後端完成外部媒體本地化後再由 SSE 更新
+                    setNotes(prev => prev.map(n => n.ts === ts ? {
+                        ...n,
+                        m: sanitizedText,
+                        s: sanitizedText.substring(0, 200),
+                        hasMore: sanitizedText.length > 200
+                    } : n));
 
                     const currentTab = activeTabRef.current;
                     const res = await fetch('/~/api/notes/update', {
@@ -3031,27 +3135,21 @@ async function uploadFile(file) {
 
                     if (!res.ok) {
                         HFS.toast('Failed to update note', 'error');
+                        if (previousNote) {
+                            setNotes(prev => prev.map(n => n.ts === ts ? previousNote : n));
+                        }
                         return;
                     }
 
-                    setNotes(prev => prev.map(n => n.ts === ts ? {
-                        ...n,
-                        m: sanitizedText,
-                        s: sanitizedText.substring(0, 200),
-                        hasMore: sanitizedText.length > 200,
-                        _rev: Date.now()
-                    } : n));
-
-                    setTimeout(() => {
-                        scrollToNoteByTs(ts);
-                    }, 120);
-
                 } catch (e) {
                     HFS.toast('Failed to update note', 'error');
+                    if (previousNote) {
+                        setNotes(prev => prev.map(n => n.ts === ts ? previousNote : n));
+                    }
                 }
             };
             doEdit();
-        }, [sanitizeText, scrollToNoteByTs]);
+        }, [sanitizeText]);
 
         const handleRenameTs = useCallback(async (oldTs, newTs) => {
             const currentTab = activeTabRef.current;
