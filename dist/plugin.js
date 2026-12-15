@@ -290,7 +290,7 @@ exports.config = {
 }
 
 exports.init = async api => {
-    const { getCurrentUsername } = api.require('./auth')
+    const { getCurrentUsername: getHfsUsername } = api.require('./auth')
     const fs = api.require('fs/promises')
     const fss = api.require('fs')
     const path = api.require('path')
@@ -299,6 +299,8 @@ exports.init = async api => {
     const { spawn } = api.require('child_process')
     const http = api.require('http')
     const https = api.require('https')
+    const net = api.require('net')
+    const dgram = api.require('dgram')
     const storage = api.storageDir
 
     const API_BASE = `${api.Const.API_URI}notes/`
@@ -314,6 +316,10 @@ exports.init = async api => {
     const BACKUP_STATE_FILE = path.join(BACKUP_DIR, '_backup_state.json')
     const TRASH_DIR = path.join(storage, 'trash')
     const ACCOUNTS_DIR = path.join(storage, 'accounts')
+    const SYNC_STATE_FILE = path.join(storage, 'sync_state.json')
+    const SYNC_OUTBOX_FILE = path.join(storage, 'sync_outbox.json')
+    const SYNC_DISCOVERY_PORT = 39377
+    const SYNC_MULTICAST = '239.255.77.78'
     const TABS_MAP_FILE = path.join(TABS_DIR, '_tabs_map.json')
 
     const SPAM_DELAY = 1000
@@ -363,6 +369,28 @@ exports.init = async api => {
     let lastBackupAt = 0
     let isApplyingTabList = false
     let lastKnownTabNames = null
+    let syncState = null
+    let syncDiscoverySocket = null
+    let syncAnnounceTimer = null
+    let syncTimer = null
+    let syncVersionPollTimer = null
+    let syncRevision = 0
+    let lastMasterVersion = null
+    let syncWatchActive = false
+    let syncPushSupported = true
+    let syncPushRetryAt = 0
+    let syncRunning = false
+    let syncNotifyPending = false
+    let syncScheduled = null
+    let syncBroadcastTimer = null
+    let syncOutboxQueue = Promise.resolve()
+    let syncOutboxCount = 0
+    let syncMasterOffline = false
+    let syncMasterTcpAt = 0
+    let syncMasterTcpOk = true
+    const discoveredSyncPeers = new Map()
+    const syncPairAttempts = new Map()
+    const syncWaiters = new Set()
 
     // 備份節奏：以「實際經過時間」為準，每分鐘檢查一次是否到??
     const BACKUP_CHECK_INTERVAL_MS = 60 * 1000
@@ -379,6 +407,10 @@ exports.init = async api => {
     await fs.mkdir(TEMP_DIR, { recursive: true }).catch(() => {})
     await fs.mkdir(BACKUP_DIR, { recursive: true }).catch(() => {})
     await fs.mkdir(ACCOUNTS_DIR, { recursive: true }).catch(() => {})
+    syncState = await loadSyncState()
+    syncMasterOffline = Boolean(syncState.lastSyncError)
+    await saveSyncState().catch(() => {})
+    syncOutboxCount = (await loadSyncOutbox().catch(() => [])).length
 
     // 舊版可能留下已移除的 config_tab 值（例如 manage），導向有效的分??
     {
@@ -527,6 +559,35 @@ exports.init = async api => {
     function getTabPublicConfig(tab) {
         const found = getTabConfig(tab)
         return found ? (found.publicNote === true) : false
+    }
+
+    function getHeaderValue(ctx, name) {
+        try {
+            if (ctx && typeof ctx.get === 'function') {
+                const value = ctx.get(name)
+                if (value) return String(value)
+            }
+        } catch {}
+        const headers = ctx && (ctx.request?.headers || ctx.req?.headers)
+        const value = headers && headers[String(name).toLowerCase()]
+        return value ? String(value) : ''
+    }
+
+    function getSyncPeerBySecret(secret) {
+        if (!secret || !syncState || !Array.isArray(syncState.peers)) return null
+        for (const peer of syncState.peers) {
+            if (peer && peer.secret && peer.secret === secret) return peer
+        }
+        return null
+    }
+
+    function getCurrentUsername(ctx) {
+        const secret = getHeaderValue(ctx, 'x-notes-sync-secret')
+        if (secret && syncState && syncState.enabled && getSyncPeerBySecret(secret)) {
+            if (getHeaderValue(ctx, 'x-notes-sync-admin') === '1') return 'admin'
+            return getHeaderValue(ctx, 'x-notes-sync-user') || null
+        }
+        return getHfsUsername(ctx)
     }
 
     function isHfsAdmin(username) {
@@ -1266,6 +1327,946 @@ exports.init = async api => {
         for (const ts of Object.keys(notesMap)) {
             if (typeof overrides[ts] === 'boolean') notesMap[ts].collapsed = overrides[ts]
         }
+    }
+
+    async function loadSyncOutbox() {
+        try {
+            const data = JSON.parse(await fs.readFile(SYNC_OUTBOX_FILE, 'utf-8'))
+            return Array.isArray(data.ops) ? data.ops : []
+        } catch {
+            return []
+        }
+    }
+
+    async function saveSyncOutbox(ops) {
+        await ensureDir(storage)
+        const tmp = `${SYNC_OUTBOX_FILE}.tmp-${process.pid}-${Date.now()}`
+        const payload = JSON.stringify({ version: 1, ops: Array.isArray(ops) ? ops : [] }, null, 2)
+        await fs.writeFile(tmp, payload, 'utf-8')
+        try {
+            await fs.rename(tmp, SYNC_OUTBOX_FILE)
+        } catch {
+            await fs.writeFile(SYNC_OUTBOX_FILE, payload, 'utf-8')
+            await fs.unlink(tmp).catch(() => {})
+        }
+    }
+
+    function appendSyncOutbox(op) {
+        if (!syncState || !syncState.master || !syncState.enabled || !op) return Promise.resolve()
+        const entry = { ...op }
+        if (!entry.id) entry.id = crypto.randomBytes(8).toString('hex')
+        if (!entry.at) entry.at = Date.now()
+        const previous = syncOutboxQueue.catch(() => {})
+        syncOutboxQueue = previous.then(async () => {
+            const ops = await loadSyncOutbox()
+            if (!ops.some(item => item.id === entry.id)) ops.push(entry)
+            await saveSyncOutbox(ops)
+            syncOutboxCount = ops.length
+        })
+        return syncOutboxQueue
+    }
+
+    async function removeSyncOutboxOps(ids) {
+        const remove = new Set(Array.isArray(ids) ? ids : [])
+        if (remove.size === 0) return
+        const previous = syncOutboxQueue.catch(() => {})
+        syncOutboxQueue = previous.then(async () => {
+            const ops = await loadSyncOutbox()
+            const remaining = ops.filter(op => !remove.has(op.id))
+            await saveSyncOutbox(remaining)
+            syncOutboxCount = remaining.length
+        })
+        await syncOutboxQueue
+    }
+
+    function attachOfflineOutboxRecorder(ctx) {
+        if (!syncState || !syncState.master || !syncState.enabled) return
+        try {
+            if (!ctx.res || typeof ctx.res.once !== 'function') return
+            ctx.res.once('finish', () => {
+                if (ctx.status >= 400) return
+                const op = ctx.state && ctx.state.notesOfflineOp
+                if (op) appendSyncOutbox(op).catch(() => {})
+            })
+        } catch {}
+    }
+
+    // ============================================
+    // Database sync: six-digit pairing code, master mirror, incremental pull
+    // ============================================
+    function syncServerName() {
+        return String(api.getHfsConfig('title') || api.getHfsConfig('serverName') || 'HFS Notes').slice(0, 80)
+    }
+
+    function markSyncChanged() {
+        syncRevision++
+        for (const wake of [...syncWaiters]) {
+            try { wake() } catch {}
+        }
+        syncWaiters.clear()
+    }
+
+    function syncLocalPort() {
+        const httpsPort = Number(api.getHfsConfig('https_port'))
+        if (httpsPort > 0) return httpsPort
+        return Number(api.getHfsConfig('port')) || 80
+    }
+
+    function syncLocalProtocol() {
+        return Number(api.getHfsConfig('https_port')) > 0 ? 'https' : 'http'
+    }
+
+    function generateSyncCode() {
+        try {
+            return String(crypto.randomInt(100000, 1000000))
+        } catch {
+            return String(100000 + Math.floor(Math.random() * 900000))
+        }
+    }
+
+    function normalizeSyncUrl(value) {
+        const text = String(value || '').trim().replace(/\/+$/, '')
+        if (!text) return ''
+        try {
+            const parsed = new URL(text)
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return ''
+            return parsed.origin + parsed.pathname.replace(/\/+$/, '')
+        } catch {
+            return ''
+        }
+    }
+
+    function checkMasterTcp(useCache = false) {
+        if (useCache && Date.now() - syncMasterTcpAt < 2000) {
+            return Promise.resolve(syncMasterTcpOk)
+        }
+        return new Promise(resolve => {
+            if (!syncState || !syncState.master) { resolve(false); return }
+            let parsed
+            try { parsed = new URL(syncState.master.url) } catch { resolve(false); return }
+            const port = Number(parsed.port) || (parsed.protocol === 'https:' ? 443 : 80)
+            const socket = net.connect({ host: parsed.hostname, port })
+            let done = false
+            const finish = value => {
+                if (done) return
+                done = true
+                syncMasterTcpAt = Date.now()
+                syncMasterTcpOk = value
+                try { socket.destroy() } catch {}
+                resolve(value)
+            }
+            socket.setTimeout(1500, () => finish(false))
+            socket.once('connect', () => finish(true))
+            socket.once('error', () => finish(false))
+        })
+    }
+
+    async function loadSyncState() {
+        let data = {}
+        try {
+            data = JSON.parse(await fs.readFile(SYNC_STATE_FILE, 'utf-8'))
+        } catch {}
+        const code = /^\d{6}$/.test(String(data.code || '')) ? String(data.code) : generateSyncCode()
+        const master = data.master && data.master.url && data.master.secret
+            ? {
+                url: normalizeSyncUrl(data.master.url),
+                secret: String(data.master.secret),
+                code: String(data.master.code || ''),
+                name: String(data.master.name || 'Master')
+            }
+            : null
+        return {
+            version: 1,
+            code,
+            instanceId: String(data.instanceId || crypto.randomBytes(12).toString('hex')),
+            enabled: data.enabled === true,
+            peers: Array.isArray(data.peers)
+                ? data.peers.filter(p => p && p.secret && p.id).map(p => ({
+                    id: String(p.id),
+                    secret: String(p.secret),
+                    name: String(p.name || 'Slave').slice(0, 80),
+                    code: String(p.code || ''),
+                    url: normalizeSyncUrl(p.url) || '',
+                    pairedAt: Number(p.pairedAt) || Date.now(),
+                    lastSeen: Number(p.lastSeen) || 0
+                }))
+                : [],
+            master: master && master.url ? master : null,
+            lastSyncAt: Number(data.lastSyncAt) || 0,
+            lastSyncError: String(data.lastSyncError || ''),
+            lastSyncFiles: Number(data.lastSyncFiles) || 0,
+            lastSyncDeleted: Number(data.lastSyncDeleted) || 0
+        }
+    }
+
+    async function saveSyncState() {
+        if (!syncState) return
+        await ensureDir(storage)
+        const payload = {
+            version: 1,
+            code: syncState.code,
+            instanceId: syncState.instanceId,
+            enabled: syncState.enabled === true,
+            peers: Array.isArray(syncState.peers) ? syncState.peers : [],
+            master: syncState.master || null,
+            lastSyncAt: syncState.lastSyncAt || 0,
+            lastSyncError: syncState.lastSyncError || '',
+            lastSyncFiles: syncState.lastSyncFiles || 0,
+            lastSyncDeleted: syncState.lastSyncDeleted || 0
+        }
+        const tmp = `${SYNC_STATE_FILE}.tmp-${process.pid}-${Date.now()}`
+        await fs.writeFile(tmp, JSON.stringify(payload, null, 2), 'utf-8')
+        try {
+            await fs.rename(tmp, SYNC_STATE_FILE)
+        } catch {
+            await fs.writeFile(SYNC_STATE_FILE, JSON.stringify(payload, null, 2), 'utf-8')
+            await fs.unlink(tmp).catch(() => {})
+        }
+    }
+
+    function getSyncStatus() {
+        if (!syncState) return { enabled: false, code: '', paired: false }
+        const now = Date.now()
+        for (const [code, peer] of discoveredSyncPeers) {
+            if (now - peer.seen > 60000) discoveredSyncPeers.delete(code)
+        }
+        return {
+            code: syncState.code,
+            enabled: syncState.enabled === true,
+            paired: Boolean(syncState.master),
+            master: syncState.master ? {
+                url: syncState.master.url,
+                code: syncState.master.code,
+                name: syncState.master.name
+            } : null,
+            peers: Array.isArray(syncState.peers) ? syncState.peers.length : 0,
+            lastSyncAt: syncState.lastSyncAt || 0,
+            lastSyncError: syncState.lastSyncError || '',
+            lastSyncFiles: syncState.lastSyncFiles || 0,
+            lastSyncDeleted: syncState.lastSyncDeleted || 0,
+            outbox: syncOutboxCount,
+            offline: syncMasterOffline === true,
+            running: syncRunning,
+            discovered: [...discoveredSyncPeers.values()].map(p => ({
+                code: p.code,
+                name: p.name,
+                url: p.url,
+                seen: p.seen
+            }))
+        }
+    }
+
+    function resolveSyncPath(relativePath) {
+        const rel = String(relativePath || '').replace(/\\/g, '/')
+        const root = rel.split('/')[0]
+        if (!['tabs', 'img', 'mov', 'att', 'thumb', 'accounts'].includes(root)) throw new Error('Invalid sync path')
+        if (rel.startsWith('/') || rel.includes('\0') || rel.split('/').includes('..')) throw new Error('Invalid sync path')
+        const full = path.resolve(storage, rel)
+        const storageRoot = path.resolve(storage)
+        if (!full.startsWith(storageRoot + path.sep)) throw new Error('Invalid sync path')
+        return full
+    }
+
+    async function collectSyncFiles() {
+        const result = new Map()
+        const roots = ['tabs', 'img', 'mov', 'att', 'thumb', 'accounts']
+        for (const root of roots) {
+            const stack = [{ full: path.join(storage, root), rel: root }]
+            while (stack.length > 0) {
+                const current = stack.pop()
+                const entries = await fs.readdir(current.full, { withFileTypes: true }).catch(() => [])
+                for (const entry of entries) {
+                    const rel = `${current.rel}/${entry.name}`
+                    const full = path.join(current.full, entry.name)
+                    if (entry.isDirectory()) {
+                        stack.push({ full, rel })
+                    } else if (entry.isFile() && !entry.name.includes('.sync-tmp-') && !entry.name.includes('.sync-upload') && !entry.name.includes('.tmp-')) {
+                        const stat = await fs.stat(full).catch(() => null)
+                        if (stat) result.set(rel, { size: stat.size, mtimeMs: stat.mtimeMs })
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    async function buildSyncManifest() {
+        const files = []
+        const local = await collectSyncFiles()
+        for (const [relativePath, stat] of local) {
+            files.push({ path: relativePath, size: stat.size, mtimeMs: stat.mtimeMs })
+        }
+        return {
+            ok: true,
+            plugin: 'Notes',
+            code: syncState ? syncState.code : '',
+            name: syncServerName(),
+            generatedAt: Date.now(),
+            tabList: api.getConfig('tabList') || [],
+            accountsIncluded: true,
+            files
+        }
+    }
+
+    function syncRequest(method, urlString, { headers = {}, body = null, timeout = 15000 } = {}) {
+        return new Promise((resolve, reject) => {
+            let parsed
+            try { parsed = new URL(urlString) } catch { reject(new Error('Invalid sync URL')); return }
+            const lib = parsed.protocol === 'https:' ? https : http
+            const request = lib.request(parsed, { method, headers }, response => {
+                const chunks = []
+                response.on('data', chunk => chunks.push(chunk))
+                response.on('end', () => resolve({
+                    status: response.statusCode || 0,
+                    headers: response.headers,
+                    buffer: Buffer.concat(chunks)
+                }))
+                response.on('error', reject)
+            })
+            request.setTimeout(timeout, () => request.destroy(new Error('Sync request timed out')))
+            request.on('error', reject)
+            if (body) request.write(body)
+            request.end()
+        })
+    }
+
+    async function syncJson(method, urlString, { headers = {}, body = null, timeout = 30000 } = {}) {
+        const response = await syncRequest(method, urlString, { headers, body, timeout })
+        let data = null
+        try { data = JSON.parse(response.buffer.toString('utf-8')) } catch {}
+        return { ...response, data }
+    }
+
+    function outboxAttachmentPaths(op) {
+        if (!op || (op.type !== 'add' && op.type !== 'update') || !op.m) return []
+        const tab = String(op.tab || '')
+        if (!tab) return []
+        const paths = []
+        const addIfExists = (full) => {
+            if (full && fss.existsSync(full)) {
+                paths.push({ full, rel: path.relative(storage, full).split(path.sep).join('/') })
+            }
+        }
+        for (const id of extractImageIds(op.m)) {
+            addIfExists(path.join(getTabImgDir(tab), id))
+            addIfExists(path.join(getTabThumbDir(tab), id))
+        }
+        for (const id of extractMovIds(op.m)) {
+            addIfExists(path.join(getTabMovDir(tab), id))
+            const base = path.basename(id, path.extname(id))
+            addIfExists(path.join(getTabThumbDir(tab), base + '.jpg'))
+            addIfExists(path.join(getTabThumbDir(tab), base + '.gif'))
+        }
+        for (const id of extractAttIds(op.m)) {
+            addIfExists(path.join(getTabAttDir(tab), id))
+        }
+        return paths
+    }
+
+    async function flushSyncOutbox() {
+        if (!syncState || !syncState.enabled || !syncState.master) return true
+        await syncOutboxQueue.catch(() => {})
+        const ops = await loadSyncOutbox()
+        syncOutboxCount = ops.length
+        if (ops.length === 0) return true
+        try {
+            const pushed = new Set()
+            for (const op of ops) {
+                for (const file of outboxAttachmentPaths(op)) {
+                    if (pushed.has(file.rel)) continue
+                    pushed.add(file.rel)
+                    const buffer = await fs.readFile(file.full)
+                    const chunkSize = 4 * 1024 * 1024
+                    for (let offset = 0; offset < buffer.length; offset += chunkSize) {
+                        const chunk = buffer.subarray(offset, Math.min(buffer.length, offset + chunkSize))
+                        const response = await syncJson('POST', `${syncState.master.url}${API_BASE}sync/push-file`, {
+                            headers: {
+                                'content-type': 'application/json',
+                                'x-hfs-anti-csrf': '1',
+                                'x-notes-sync-secret': syncState.master.secret
+                            },
+                            body: Buffer.from(JSON.stringify({
+                                path: file.rel,
+                                data: chunk.toString('base64'),
+                                offset,
+                                total: buffer.length
+                            })),
+                            timeout: 120000
+                        })
+                        if (response.status !== 200) throw new Error(response.data?.error || `push file HTTP ${response.status}`)
+                    }
+                }
+            }
+            const response = await syncJson('POST', `${syncState.master.url}${API_BASE}sync/apply`, {
+                headers: {
+                    'content-type': 'application/json',
+                    'x-hfs-anti-csrf': '1',
+                    'x-notes-sync-secret': syncState.master.secret
+                },
+                body: Buffer.from(JSON.stringify({ ops })),
+                timeout: 120000
+            })
+            if (response.status !== 200 || !response.data) throw new Error(response.data?.error || `apply HTTP ${response.status}`)
+            const done = [...(response.data.applied || []), ...(response.data.skipped || [])]
+            if (done.length > 0) await removeSyncOutboxOps(done)
+            syncMasterOffline = false
+            return true
+        } catch (error) {
+            syncMasterOffline = true
+            return false
+        }
+    }
+
+    function downloadSyncFile(urlString, destination, headers, timeout = 120000) {
+        return new Promise((resolve, reject) => {
+            let parsed
+            try { parsed = new URL(urlString) } catch { reject(new Error('Invalid sync URL')); return }
+            const lib = parsed.protocol === 'https:' ? https : http
+            const request = lib.request(parsed, { method: 'GET', headers }, response => {
+                if (response.statusCode !== 200) {
+                    response.resume()
+                    reject(new Error(`Sync file HTTP ${response.statusCode}`))
+                    return
+                }
+                const writer = fss.createWriteStream(destination)
+                response.pipe(writer)
+                writer.on('finish', resolve)
+                writer.on('error', reject)
+                response.on('error', reject)
+            })
+            request.setTimeout(timeout, () => request.destroy(new Error('Sync download timed out')))
+            request.on('error', reject)
+            request.end()
+        })
+    }
+
+    function announceSyncPresence() {
+        const socket = syncDiscoverySocket
+        if (!socket || !syncState || !syncState.enabled) return
+        const payload = Buffer.from(JSON.stringify({
+            app: 'hfs-notes-sync',
+            version: 1,
+            code: syncState.code,
+            id: syncState.instanceId,
+            name: syncServerName(),
+            port: syncLocalPort(),
+            https: syncLocalProtocol() === 'https'
+        }))
+        try { socket.send(payload, SYNC_DISCOVERY_PORT, '255.255.255.255') } catch {}
+        try { socket.send(payload, SYNC_DISCOVERY_PORT, SYNC_MULTICAST) } catch {}
+    }
+
+    function startSyncDiscovery() {
+        if (!syncState || !syncState.enabled || syncDiscoverySocket) return
+        try {
+            const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true })
+            syncDiscoverySocket = socket
+            socket.on('error', () => {})
+            socket.on('message', (buffer, rinfo) => {
+                try {
+                    const data = JSON.parse(buffer.toString('utf-8'))
+                    if (!data || data.app !== 'hfs-notes-sync' || data.id === syncState.instanceId) return
+                    if (!/^\d{6}$/.test(String(data.code || ''))) return
+                    const port = Number(data.port)
+                    if (!Number.isFinite(port) || port < 1 || port > 65535) return
+                    const protocol = data.https ? 'https' : 'http'
+                    discoveredSyncPeers.set(String(data.code), {
+                        code: String(data.code),
+                        name: String(data.name || 'HFS Notes').slice(0, 80),
+                        url: `${protocol}://${rinfo.address}:${port}`,
+                        seen: Date.now()
+                    })
+                } catch {}
+            })
+            socket.bind(SYNC_DISCOVERY_PORT, () => {
+                try { socket.setBroadcast(true) } catch {}
+                try { socket.addMembership(SYNC_MULTICAST) } catch {}
+                announceSyncPresence()
+            })
+            syncAnnounceTimer = setInterval(announceSyncPresence, 5000)
+        } catch {
+            syncDiscoverySocket = null
+        }
+    }
+
+    function stopSyncDiscovery() {
+        if (syncAnnounceTimer) {
+            clearInterval(syncAnnounceTimer)
+            syncAnnounceTimer = null
+        }
+        if (syncDiscoverySocket) {
+            try { syncDiscoverySocket.close() } catch {}
+            syncDiscoverySocket = null
+        }
+    }
+
+    function stopSyncService() {
+        syncWatchActive = false
+        stopSyncDiscovery()
+        if (syncTimer) {
+            clearInterval(syncTimer)
+            syncTimer = null
+        }
+        if (syncVersionPollTimer) {
+            clearInterval(syncVersionPollTimer)
+            syncVersionPollTimer = null
+        }
+    }
+
+    function startSyncVersionPolling() {
+        if (!syncState || !syncState.master || !syncState.enabled || syncVersionPollTimer) return
+        syncVersionPollTimer = setInterval(async () => {
+            if (!syncState || !syncState.enabled || !syncState.master || syncRunning) return
+            if (!syncPushSupported && Date.now() < syncPushRetryAt) return
+            try {
+                const response = await syncJson('GET', `${syncState.master.url}${API_BASE}sync/version`, {
+                    headers: { 'x-notes-sync-secret': syncState.master.secret },
+                    timeout: 8000
+                })
+                if (response.status === 200) syncPushSupported = true
+                else if (response.status === 404 || response.status === 405 || response.status === 418) {
+                    syncPushSupported = false
+                    syncPushRetryAt = Date.now() + 60000
+                }
+                if (response.status !== 200 || !response.data) return
+                const version = Number(response.data.version)
+                if (!Number.isFinite(version)) return
+                if (lastMasterVersion === null) {
+                    lastMasterVersion = version
+                    return
+                }
+                if (version !== lastMasterVersion) {
+                    lastMasterVersion = version
+                    requestSyncNotify()
+                }
+            } catch {}
+        }, 2000)
+    }
+
+    async function watchMasterChanges() {
+        if (!syncWatchActive || !syncState || !syncState.enabled || !syncState.master) return
+        if (syncRunning) {
+            setTimeout(watchMasterChanges, 700)
+            return
+        }
+        if (!syncPushSupported && Date.now() < syncPushRetryAt) {
+            setTimeout(watchMasterChanges, 5000)
+            return
+        }
+        try {
+            const response = await syncJson('GET',
+                `${syncState.master.url}${API_BASE}sync/wait?version=${Number(lastMasterVersion) || 0}`,
+                {
+                    headers: { 'x-notes-sync-secret': syncState.master.secret },
+                    timeout: 25000
+                })
+            if (response.status === 200) {
+                syncPushSupported = true
+            } else if (response.status === 404 || response.status === 405 || response.status === 418) {
+                syncPushSupported = false
+                syncPushRetryAt = Date.now() + 60000
+            }
+            if (response.status === 200 && response.data) {
+                const version = Number(response.data.version)
+                if (Number.isFinite(version) && version !== lastMasterVersion && !syncRunning) {
+                    lastMasterVersion = version
+                    requestSyncNotify()
+                }
+            }
+        } catch {}
+        if (syncWatchActive) setTimeout(watchMasterChanges, syncPushSupported ? 500 : 5000)
+    }
+
+    function startSyncWatcher() {
+        if (syncWatchActive || !syncState || !syncState.master || !syncState.enabled) return
+        syncWatchActive = true
+        watchMasterChanges()
+    }
+
+    function startSyncService() {
+        if (!syncState || !syncState.enabled) {
+            stopSyncService()
+            return
+        }
+        if (syncState.master) {
+            // Paired replica: no discovery, no continuous version/wait polling.
+            stopSyncDiscovery()
+            if (syncTimer) { clearInterval(syncTimer); syncTimer = null }
+            if (syncVersionPollTimer) { clearInterval(syncVersionPollTimer); syncVersionPollTimer = null }
+            syncWatchActive = false
+            if (!syncState.lastSyncAt) setTimeout(() => { performSync().catch(() => {}) }, 800)
+            return
+        }
+        startSyncDiscovery()
+        if (syncTimer) { clearInterval(syncTimer); syncTimer = null }
+        if (syncVersionPollTimer) { clearInterval(syncVersionPollTimer); syncVersionPollTimer = null }
+        syncWatchActive = false
+    }
+
+    let lastAccessSyncAt = 0
+    function maybeSyncOnAccess() {
+        if (!syncState || !syncState.enabled || !syncState.master || syncRunning) return
+        const now = Date.now()
+        if (now - lastAccessSyncAt < 10000) return
+        lastAccessSyncAt = now
+        performSync().catch(() => {})
+    }
+
+    function scheduleSync(delay = 500) {
+        if (!syncState || !syncState.enabled || !syncState.master) return
+        if (syncScheduled) clearTimeout(syncScheduled)
+        syncScheduled = setTimeout(() => {
+            syncScheduled = null
+            if (syncRunning) {
+                scheduleSync(1000)
+                return
+            }
+            performSync().catch(() => {})
+        }, delay)
+    }
+
+    function requestSyncNotify() {
+        syncNotifyPending = true
+        if (syncRunning) {
+            scheduleSync(500)
+            return
+        }
+        performSync(true).catch(() => {})
+    }
+
+    async function broadcastSyncChange() {
+        if (!syncState || syncState.master || !Array.isArray(syncState.peers)) return
+        const peers = syncState.peers.filter(peer => peer && peer.url && peer.secret)
+        if (peers.length === 0) return
+        const body = Buffer.from(JSON.stringify({ version: syncRevision, at: Date.now() }))
+        await Promise.all(peers.map(peer => syncRequest('POST', `${peer.url}${API_BASE}sync/notify`, {
+            headers: {
+                'content-type': 'application/json',
+                'content-length': String(body.length),
+                'x-hfs-anti-csrf': '1',
+                'x-notes-sync-secret': peer.secret
+            },
+            body,
+            timeout: 4000
+        }).catch(() => {})))
+    }
+
+    function schedulePeerBroadcast() {
+        if (!syncState || syncState.master || !Array.isArray(syncState.peers) || syncState.peers.length === 0) return
+        if (syncBroadcastTimer) return
+        syncBroadcastTimer = setTimeout(() => {
+            syncBroadcastTimer = null
+            broadcastSyncChange().catch(() => {})
+        }, 120)
+    }
+
+    async function performSync(forceNotify = false) {
+        if (!syncState || !syncState.enabled || !syncState.master) return { ok: false, reason: 'not-paired' }
+        if (syncRunning) return { ok: false, reason: 'busy' }
+        syncRunning = true
+        const master = syncState.master
+        let downloaded = 0
+        let deleted = 0
+        let configChanged = false
+        try {
+            const pendingOps = await loadSyncOutbox()
+            if (pendingOps.length > 0) {
+                if (syncMasterOffline) {
+                    const probe = await syncJson('GET', `${master.url}${API_BASE}sync/manifest`, {
+                        headers: { 'x-notes-sync-secret': master.secret },
+                        timeout: 3000
+                    })
+                    if (probe.status !== 200) throw new Error('Master is offline; changes remain queued locally')
+                    syncMasterOffline = false
+                }
+                const flushed = await flushSyncOutbox()
+                if (!flushed) throw new Error('Offline changes are still waiting to sync to the master')
+            }
+            const response = await syncJson('GET', `${master.url}${API_BASE}sync/manifest`, {
+                headers: {
+                    'x-notes-sync-secret': master.secret,
+                    'x-notes-sync-port': String(syncLocalPort()),
+                    'x-notes-sync-https': syncLocalProtocol() === 'https' ? '1' : '0'
+                },
+                timeout: 10000
+            })
+            if (response.status !== 200 || !response.data || !Array.isArray(response.data.files)) {
+                throw new Error(response.data?.error || `Master manifest HTTP ${response.status}`)
+            }
+            syncMasterOffline = false
+            const manifest = response.data
+            const remote = new Map(manifest.files.map(file => [file.path, file]))
+            const mirrorAccounts = manifest.accountsIncluded === true
+                || manifest.files.some(file => String(file.path).startsWith('accounts/'))
+            const local = await collectSyncFiles()
+
+            for (const [relativePath, file] of remote) {
+                const current = local.get(relativePath)
+                if (current && current.size === file.size && Math.abs(current.mtimeMs - file.mtimeMs) < 2) continue
+                const full = resolveSyncPath(relativePath)
+                await ensureDir(path.dirname(full))
+                const tmp = `${full}.sync-tmp-${process.pid}-${Date.now()}`
+                try {
+                    await downloadSyncFile(`${master.url}${API_BASE}sync/file?path=${encodeURIComponent(relativePath)}`, tmp, {
+                        'x-notes-sync-secret': master.secret
+                    })
+                    await fs.unlink(full).catch(() => {})
+                    await fs.rename(tmp, full)
+                    const mtime = new Date(Number(file.mtimeMs) || Date.now())
+                    await fs.utimes(full, mtime, mtime).catch(() => {})
+                    downloaded++
+                } catch (error) {
+                    await fs.unlink(tmp).catch(() => {})
+                    throw error
+                }
+            }
+
+            for (const relativePath of local.keys()) {
+                if (remote.has(relativePath)) continue
+                if (relativePath.startsWith('accounts/') && !mirrorAccounts) continue
+                try {
+                    await fs.unlink(resolveSyncPath(relativePath))
+                    deleted++
+                } catch {}
+            }
+
+            // 移除同步後留下的空目錄，避免自我修復把已刪除的 tab 又註冊回來
+            for (const root of ['tabs', 'img', 'mov', 'att', 'thumb', 'accounts']) {
+                const removeEmpty = async (dir) => {
+                    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => [])
+                    for (const entry of entries) {
+                        if (entry.isDirectory()) await removeEmpty(path.join(dir, entry.name))
+                    }
+                    if (path.resolve(dir) !== path.resolve(storage, root)) {
+                        await fs.rmdir(dir).catch(() => {})
+                    }
+                }
+                await removeEmpty(path.join(storage, root))
+            }
+
+            if (Array.isArray(manifest.tabList) && JSON.stringify(manifest.tabList) !== JSON.stringify(api.getConfig('tabList'))) {
+                await api.setConfig('tabList', manifest.tabList).catch(() => {})
+                configChanged = true
+            }
+
+            lastIndexStats.clear()
+            tabUsageCache.clear()
+            syncState.lastSyncAt = Date.now()
+            syncState.lastSyncError = ''
+            syncState.lastSyncFiles = downloaded
+            syncState.lastSyncDeleted = deleted
+            await saveSyncState()
+            const shouldNotify = forceNotify || syncNotifyPending || downloaded > 0 || deleted > 0 || configChanged
+            if (shouldNotify) {
+                syncNotifyPending = false
+                api.notifyClient('notes', 'syncApplied', {
+                    tab: null,
+                    downloaded,
+                    deleted,
+                    configChanged,
+                    at: syncState.lastSyncAt
+                })
+            }
+            return { ok: true, downloaded, deleted }
+        } catch (error) {
+            syncMasterOffline = true
+            syncState.lastSyncError = String(error && error.message ? error.message : error)
+            await saveSyncState().catch(() => {})
+            return { ok: false, error: syncState.lastSyncError }
+        } finally {
+            syncRunning = false
+        }
+    }
+
+    async function pairWithMaster(code) {
+        if (!syncState) throw new Error('Sync not ready')
+        if (syncState.master) throw new Error('This server is already paired')
+        const masterCode = String(code || '').trim()
+        if (!/^\d{6}$/.test(masterCode)) throw new Error('Master code must be 6 digits')
+        if (masterCode === syncState.code) throw new Error('Cannot pair with itself')
+        let target = ''
+        const discovered = discoveredSyncPeers.get(masterCode)
+        if (!discovered) {
+            announceSyncPresence()
+            for (let i = 0; i < 12 && !target; i++) {
+                await new Promise(resolve => setTimeout(resolve, 250))
+                const peer = discoveredSyncPeers.get(masterCode)
+                if (peer) target = peer.url
+            }
+        } else {
+            target = discovered.url
+        }
+        if (!target) throw new Error('Master code not found on this LAN. Make sure both servers have database sync enabled and are on the same network.')
+        const response = await syncJson('POST', `${target}${API_BASE}sync/pair`, {
+            headers: { 'content-type': 'application/json', 'x-hfs-anti-csrf': '1' },
+            body: Buffer.from(JSON.stringify({
+                code: masterCode,
+                slaveCode: syncState.code,
+                name: syncServerName(),
+                port: syncLocalPort(),
+                https: syncLocalProtocol() === 'https'
+            })),
+            timeout: 20000
+        })
+        if (response.status !== 200 || !response.data || !response.data.secret) {
+            throw new Error(response.data?.error || `Pairing failed (HTTP ${response.status})`)
+        }
+        syncState.master = {
+            url: target,
+            secret: String(response.data.secret),
+            code: masterCode,
+            name: String(response.data.name || 'Master')
+        }
+        syncState.enabled = true
+        syncState.lastSyncAt = 0
+        syncState.lastSyncError = ''
+        lastMasterVersion = null
+        syncPushSupported = true
+        syncPushRetryAt = 0
+        await saveSyncState()
+        startSyncService()
+        setTimeout(() => { performSync().catch(() => {}) }, 600)
+        return getSyncStatus()
+    }
+
+    async function proxyToMaster(ctx, pathname, method) {
+        if (!syncState || !syncState.enabled || !syncState.master) return false
+        if (pathname.startsWith(`${API_BASE}sync/`) || pathname.startsWith(`${ADMIN_API}sync/`)) return false
+        if (!pathname.startsWith(API_BASE) && !pathname.startsWith('/~/notes/')) return false
+        if (syncMasterOffline) {
+            if (ctx.state) ctx.state.notesOffline = true
+            return false
+        }
+
+        const master = syncState.master
+        const targetPath = pathname
+        const query = ctx.querystring || (ctx.search ? String(ctx.search).replace(/^\?/, '') : '')
+        const target = `${master.url}${targetPath}${query ? '?' + query : ''}`
+
+        // 全鏡像模式：唯讀資料庫管理，只保留備份資料庫
+        if (pathname.startsWith(ADMIN_API)) {
+            const allowed =
+                (method === 'GET' && (
+                    pathname === `${ADMIN_API}manage` ||
+                    pathname === `${ADMIN_API}backup-status` ||
+                    pathname === `${ADMIN_API}manage/backup-download`
+                )) ||
+                (method === 'POST' && pathname === `${ADMIN_API}backup`)
+            if (!allowed) {
+                ctx.status = 403
+                ctx.body = { error: 'Full mirror mode: database management is disabled. Only database backup is available.' }
+                return true
+            }
+        }
+        if (method !== 'GET' && method !== 'HEAD') {
+            const reachable = await checkMasterTcp(false)
+            if (!reachable) {
+                syncMasterOffline = true
+                if (ctx.state) ctx.state.notesOffline = true
+                return false
+            }
+        } else {
+            const reachable = await checkMasterTcp(true)
+            if (!reachable) {
+                syncMasterOffline = true
+                if (ctx.state) ctx.state.notesOffline = true
+                return false
+            }
+        }
+        const headers = {}
+        const incoming = ctx.request?.headers || {}
+        for (const name of ['content-type', 'accept', 'range', 'if-range', 'if-none-match', 'if-modified-since', 'x-hfs-anti-csrf']) {
+            if (incoming[name]) headers[name] = incoming[name]
+        }
+        headers['x-notes-sync-secret'] = master.secret
+        const localUser = getHfsUsername(ctx)
+        if (localUser) headers['x-notes-sync-user'] = localUser
+        if (isHfsAdmin(localUser)) headers['x-notes-sync-admin'] = '1'
+
+        let body = null
+        if (method !== 'GET' && method !== 'HEAD') {
+            let raw = ctx.state && ctx.state.params
+            const isEmptyObject = value => value && typeof value === 'object' && !Buffer.isBuffer(value) && Object.keys(value).length === 0
+            if (!raw || isEmptyObject(raw)) raw = ctx.request?.body
+            if (Buffer.isBuffer(raw)) body = raw
+            else if (typeof raw === 'string') body = Buffer.from(raw)
+            else if (raw && typeof raw === 'object' && Object.keys(raw).length > 0) body = Buffer.from(JSON.stringify(raw))
+            else if (typeof ctx.getBody === 'function') {
+                const fetched = await ctx.getBody().catch(() => null)
+                if (fetched) body = Buffer.from(typeof fetched === 'string' ? fetched : JSON.stringify(fetched))
+            }
+            if (body && !headers['content-type']) headers['content-type'] = 'application/json'
+            if (body) headers['content-length'] = String(body.length)
+        }
+
+        await new Promise((resolve) => {
+            let failed = false
+            let parsed
+            try { parsed = new URL(target) } catch {
+                failed = true
+                resolve()
+                return
+            }
+            const lib = parsed.protocol === 'https:' ? https : http
+            const request = lib.request(parsed, { method, headers }, response => {
+                syncMasterOffline = false
+                ctx.status = response.statusCode || 502
+                for (const name of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control', 'etag', 'last-modified', 'content-disposition', 'content-encoding']) {
+                    if (response.headers[name]) ctx.set(name, response.headers[name])
+                }
+                if (method === 'GET' && pathname.startsWith('/~/notes/')) {
+                    ctx.body = response
+                    resolve()
+                    return
+                }
+                const chunks = []
+                response.on('data', chunk => chunks.push(chunk))
+                response.on('end', () => {
+                    ctx.body = Buffer.concat(chunks)
+                    resolve()
+                })
+                response.on('error', () => resolve())
+            })
+            request.setTimeout(30000, () => request.destroy(new Error('Master timeout')))
+            request.on('error', (error) => {
+                const code = String(error && error.code || '')
+                const safeFallback = method === 'GET' || method === 'HEAD' || ['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH'].includes(code)
+                if (safeFallback) {
+                    failed = true
+                } else if (!ctx.body) {
+                    ctx.status = 504
+                    ctx.body = { error: 'Master server did not respond in time; no local fallback was used to avoid a duplicate write' }
+                }
+                resolve()
+            })
+            if (body) request.write(body)
+            request.end()
+            ctx.state.notesProxyResult = { failed: () => failed }
+        })
+
+        const proxyFailed = Boolean(ctx.state && ctx.state.notesProxyResult && ctx.state.notesProxyResult.failed())
+        if (ctx.state) delete ctx.state.notesProxyResult
+        if (proxyFailed) {
+            syncMasterOffline = true
+            if (ctx.state) ctx.state.notesOffline = true
+            return false
+        }
+
+        if ((method === 'GET' || method === 'HEAD') && [400, 418, 500, 502, 503, 504].includes(Number(ctx.status))) {
+            syncMasterOffline = true
+            if (ctx.state) ctx.state.notesOffline = true
+            ctx.status = 200
+            ctx.body = null
+            return false
+        }
+
+        if (method !== 'GET' && method !== 'HEAD') {
+            const isUpload = pathname.startsWith(`${API_BASE}upload`)
+            if (!isUpload && !pathname.startsWith(ADMIN_API)) {
+                api.notifyClient('notes', 'syncApplied', { tab: null, downloaded: 0, deleted: 0, at: Date.now() })
+            }
+        }
+        return true
     }
 
     function extractImageIds(content) {
@@ -3046,6 +4047,13 @@ exports.init = async api => {
         const lineCount = localizedM.split('\n').length
         const autoCollapsed = forceCollapsed || lineCount > 100
 
+        if (ctx.state && ctx.state.notesOffline) {
+            ctx.state.notesOfflineOp = {
+                type: 'add', tab, ts, m: localizedM, u: username,
+                starred: false, collapsed: autoCollapsed, at: Date.now()
+            }
+        }
+
         if (username && username !== 'Guest') {
             await promoteAllAttachments(localizedM, tab)
         }
@@ -3090,6 +4098,10 @@ exports.init = async api => {
         try {
             localizedM = await localizeExternalMedia(sanitizedM, tab)
         } catch (e) {}
+
+        if (ctx.state && ctx.state.notesOffline) {
+            ctx.state.notesOfflineOp = { type: 'update', tab, ts, m: localizedM, at: Date.now() }
+        }
 
         const oldImgIds = extractImageIds(note.m)
         const newImgIds = extractImageIds(localizedM)
@@ -3175,6 +4187,9 @@ exports.init = async api => {
 
         await deleteNoteFile(tab, oldTs)
 
+        if (ctx.state && ctx.state.notesOffline) {
+            ctx.state.notesOfflineOp = { type: 'rename', tab, oldTs, newTs: finalTs, at: Date.now() }
+        }
         api.notifyClient('notes', 'renameNoteTs', { tab, oldTs, newTs: finalTs })
         ctx.body = { ok: true, oldTs, newTs: finalTs }
         ctx.status = 200
@@ -3195,6 +4210,9 @@ exports.init = async api => {
         if (username !== 'admin' && note.u !== username) { ctx.status = 403; return }
 
         const newStarred = !(note.starred || false)
+        if (ctx.state && ctx.state.notesOffline) {
+            ctx.state.notesOfflineOp = { type: 'star', tab, ts, starred: newStarred, at: Date.now() }
+        }
         await updateNoteInTab(tab, ts, {
             u: note.u,
             starred: newStarred,
@@ -3230,6 +4248,12 @@ exports.init = async api => {
                 : (note.collapsed || false)
             const newCollapsed = !current
             await updateAccountCollapse(username, tab, ts, newCollapsed)
+            if (ctx.state && ctx.state.notesOffline) {
+                ctx.state.notesOfflineOp = {
+                    type: 'collapse', tab, ts, collapsed: newCollapsed,
+                    username, global: false, at: Date.now()
+                }
+            }
             api.notifyClient('notes', 'userCollapse', { ts, tab, collapsed: newCollapsed, username })
             ctx.body = { collapsed: newCollapsed, scope: 'user' }
             ctx.status = 200
@@ -3243,6 +4267,12 @@ exports.init = async api => {
             collapsed: newCollapsed
         })
 
+        if (ctx.state && ctx.state.notesOffline) {
+            ctx.state.notesOfflineOp = {
+                type: 'collapse', tab, ts, collapsed: newCollapsed,
+                username, global: true, at: Date.now()
+            }
+        }
         api.notifyClient('notes', 'toggleCollapse', { ts, tab, collapsed: newCollapsed, global: true })
         ctx.body = { collapsed: newCollapsed, scope: 'global' }
         ctx.status = 200
@@ -3281,6 +4311,9 @@ exports.init = async api => {
         }
 
         await deleteNoteFromTab(tab, ts)
+        if (ctx.state && ctx.state.notesOffline) {
+            ctx.state.notesOfflineOp = { type: 'delete', tab, ts, at: Date.now() }
+        }
         api.notifyClient('notes', 'deleteNote', { ts, tab })
         ctx.status = 200
     }
@@ -3989,6 +5022,402 @@ exports.init = async api => {
         return { backups, txtExports }
     }
 
+    async function syncPairHandler(ctx) {
+        if (!syncState || !syncState.enabled) { ctx.status = 403; ctx.body = { error: 'Database sync is disabled' }; return }
+        if (syncState.master) { ctx.status = 409; ctx.body = { error: 'This server is a replica and cannot accept pairing' }; return }
+        const ip = String(ctx.ip || 'unknown')
+        const now = Date.now()
+        const attempts = (syncPairAttempts.get(ip) || []).filter(t => now - t < 60000)
+        if (attempts.length >= 12) { ctx.status = 429; ctx.body = { error: 'Too many pairing attempts' }; return }
+        attempts.push(now)
+        syncPairAttempts.set(ip, attempts)
+
+        const body = await readJsonBody(ctx)
+        const code = String(body.code || '').trim()
+        if (!/^\d{6}$/.test(code) || code !== syncState.code) {
+            ctx.status = 403
+            ctx.body = { error: 'Invalid master code' }
+            return
+        }
+        if (syncState.peers.length >= 100) { ctx.status = 409; ctx.body = { error: 'Too many paired replicas' }; return }
+        const secret = crypto.randomBytes(24).toString('hex')
+        const slaveCode = String(body.slaveCode || '')
+        if (/^\d{6}$/.test(slaveCode)) {
+            syncState.peers = syncState.peers.filter(p => p.code !== slaveCode)
+        }
+        const remoteIp = String(ctx.ip || '').replace(/^::ffff:/, '')
+        const remotePort = Number(body.port)
+        const remoteProtocol = body.https === true ? 'https' : 'http'
+        const peerUrl = remoteIp && !remoteIp.includes(':') && Number.isFinite(remotePort) && remotePort >= 1 && remotePort <= 65535
+            ? `${remoteProtocol}://${remoteIp}:${remotePort}`
+            : ''
+        const peer = {
+            id: crypto.randomBytes(8).toString('hex'),
+            secret,
+            name: String(body.name || 'Replica').slice(0, 80),
+            code: slaveCode,
+            url: peerUrl,
+            pairedAt: now,
+            lastSeen: now
+        }
+        syncState.peers.push(peer)
+        await saveSyncState()
+        ctx.body = {
+            ok: true,
+            secret,
+            name: syncServerName(),
+            code: syncState.code
+        }
+        ctx.status = 200
+    }
+
+    async function syncPushFileHandler(ctx) {
+        if (!syncState || !syncState.enabled) { ctx.status = 403; ctx.body = { error: 'Database sync is disabled' }; return }
+        const peer = getSyncPeerBySecret(getHeaderValue(ctx, 'x-notes-sync-secret'))
+        if (!peer) { ctx.status = 401; ctx.body = { error: 'Invalid sync secret' }; return }
+        const body = await readJsonBody(ctx)
+        const relativePath = String(body.path || '')
+        const root = relativePath.split('/')[0]
+        if (!['img', 'mov', 'att', 'thumb'].includes(root)) {
+            ctx.status = 400
+            ctx.body = { error: 'Only attachment paths can be pushed' }
+            return
+        }
+        let full
+        try {
+            full = resolveSyncPath(relativePath)
+        } catch {
+            ctx.status = 400
+            ctx.body = { error: 'Invalid sync path' }
+            return
+        }
+        let buffer
+        try {
+            buffer = Buffer.from(String(body.data || ''), 'base64')
+        } catch {
+            ctx.status = 400
+            ctx.body = { error: 'Invalid file data' }
+            return
+        }
+        if (!buffer || buffer.length === 0) { ctx.status = 400; ctx.body = { error: 'Empty file' }; return }
+        const offset = Math.max(0, Number(body.offset) || 0)
+        const total = Math.max(offset + buffer.length, Number(body.total) || 0)
+        await ensureDir(path.dirname(full))
+        const tmp = `${full}.sync-upload`
+        if (offset === 0) {
+            await fs.writeFile(tmp, buffer)
+        } else {
+            await fs.appendFile(tmp, buffer)
+        }
+        if (offset + buffer.length >= total) {
+            await fs.unlink(full).catch(() => {})
+            await fs.rename(tmp, full)
+        }
+        peer.lastSeen = Date.now()
+        ctx.body = { ok: true, path: relativePath, size: buffer.length, offset, total }
+        ctx.status = 200
+    }
+
+    async function syncApplyHandler(ctx) {
+        if (!syncState || !syncState.enabled) { ctx.status = 403; ctx.body = { error: 'Database sync is disabled' }; return }
+        const peer = getSyncPeerBySecret(getHeaderValue(ctx, 'x-notes-sync-secret'))
+        if (!peer) { ctx.status = 401; ctx.body = { error: 'Invalid sync secret' }; return }
+        const body = await readJsonBody(ctx)
+        const ops = Array.isArray(body.ops) ? body.ops : []
+        const applied = []
+        const skipped = []
+        const tabs = getTabs()
+
+        const noteMtime = async (tab, ts) => {
+            const stat = await fs.stat(getNoteFilePath(tab, ts)).catch(() => null)
+            return stat ? stat.mtimeMs : 0
+        }
+
+        for (const op of ops) {
+            const id = String(op.id || crypto.randomBytes(8).toString('hex'))
+            const tab = String(op.tab || '')
+            if (!tabs.includes(tab)) { skipped.push(id); continue }
+            try {
+                if (op.type === 'add') {
+                    const ts = String(op.ts || '')
+                    const content = String(op.m || '')
+                    if (!ts || !content) { skipped.push(id); continue }
+                    const index = await loadTabIndex(tab)
+                    if (index.notes[ts]) { skipped.push(id); continue }
+                    await addNoteToTab(tab, ts, {
+                        m: content,
+                        u: String(op.u || peer.name || 'Replica'),
+                        starred: op.starred === true,
+                        collapsed: op.collapsed === true
+                    })
+                    api.notifyClient('notes', 'newNote', {
+                        ts, u: String(op.u || peer.name || 'Replica'), m: content, tab,
+                        starred: op.starred === true, collapsed: op.collapsed === true
+                    })
+                    applied.push(id)
+                } else if (op.type === 'update') {
+                    const ts = String(op.ts || '')
+                    const content = String(op.m || '')
+                    const note = await getNoteWithContent(tab, ts)
+                    if (!note || !content) { skipped.push(id); continue }
+                    if ((await noteMtime(tab, ts)) > Number(op.at || 0)) { skipped.push(id); continue }
+                    const oldImgIds = extractImageIds(note.m)
+                    const newImgIds = extractImageIds(content)
+                    const oldMovIds = extractMovIds(note.m)
+                    const newMovIds = extractMovIds(content)
+                    const oldAttIds = extractAttIds(note.m)
+                    const newAttIds = extractAttIds(content)
+                    await updateNoteInTab(tab, ts, {
+                        m: content,
+                        u: note.u,
+                        starred: note.starred || false,
+                        collapsed: note.collapsed || false
+                    })
+                    for (const imgId of oldImgIds.filter(imgId => !newImgIds.includes(imgId))) {
+                        await deleteAttachmentAcrossAllTabs(imgId, 'img')
+                        await deleteAttachmentAcrossAllTabs(imgId, 'thumb')
+                    }
+                    for (const movId of oldMovIds.filter(movId => !newMovIds.includes(movId))) {
+                        await deleteAttachmentAcrossAllTabs(movId, 'mov')
+                    }
+                    for (const attId of oldAttIds.filter(attId => !newAttIds.includes(attId))) {
+                        await deleteAttachmentAcrossAllTabs(attId, 'att')
+                    }
+                    api.notifyClient('notes', 'updateNote', {
+                        ts, tab, m: content, starred: note.starred || false, collapsed: note.collapsed || false
+                    })
+                    applied.push(id)
+                } else if (op.type === 'delete') {
+                    const ts = String(op.ts || '')
+                    const note = await getNoteWithContent(tab, ts)
+                    if (!note) { skipped.push(id); continue }
+                    if ((await noteMtime(tab, ts)) > Number(op.at || 0)) { skipped.push(id); continue }
+                    for (const imgId of extractImageIds(note.m)) {
+                        await deleteAttachmentAcrossAllTabs(imgId, 'img')
+                        await deleteAttachmentAcrossAllTabs(imgId, 'thumb')
+                    }
+                    for (const movId of extractMovIds(note.m)) {
+                        await deleteAttachmentAcrossAllTabs(movId, 'mov')
+                    }
+                    for (const attId of extractAttIds(note.m)) {
+                        await deleteAttachmentAcrossAllTabs(attId, 'att')
+                    }
+                    await deleteNoteFromTab(tab, ts)
+                    api.notifyClient('notes', 'deleteNote', { ts, tab })
+                    applied.push(id)
+                } else if (op.type === 'star') {
+                    const ts = String(op.ts || '')
+                    const note = await getNoteWithContent(tab, ts)
+                    if (!note) { skipped.push(id); continue }
+                    await updateNoteInTab(tab, ts, {
+                        u: note.u,
+                        starred: op.starred === true,
+                        collapsed: note.collapsed || false
+                    })
+                    api.notifyClient('notes', 'toggleStar', { ts, tab, starred: op.starred === true })
+                    applied.push(id)
+                } else if (op.type === 'collapse') {
+                    const ts = String(op.ts || '')
+                    const note = await getNoteWithContent(tab, ts)
+                    if (!note) { skipped.push(id); continue }
+                    const collapsed = op.collapsed === true
+                    const opUser = String(op.username || '')
+                    if (opUser && !isHfsAdmin(opUser)) {
+                        await updateAccountCollapse(opUser, tab, ts, collapsed)
+                        api.notifyClient('notes', 'userCollapse', { ts, tab, collapsed, username: opUser })
+                    } else {
+                        await updateNoteInTab(tab, ts, {
+                            u: note.u,
+                            starred: note.starred || false,
+                            collapsed
+                        })
+                        api.notifyClient('notes', 'toggleCollapse', { ts, tab, collapsed, global: true })
+                    }
+                    applied.push(id)
+                } else if (op.type === 'rename' && op.oldTs && op.newTs) {
+                    const oldTs = String(op.oldTs)
+                    const newTs = String(op.newTs)
+                    const index = await loadTabIndex(tab)
+                    if (!index.notes[oldTs] || index.notes[newTs]) { skipped.push(id); continue }
+                    const content = await loadNoteContent(tab, oldTs)
+                    if (content === null) { skipped.push(id); continue }
+                    await saveNoteContent(tab, newTs, content)
+                    index.notes[newTs] = index.notes[oldTs]
+                    delete index.notes[oldTs]
+                    await saveTabIndex(tab, index)
+                    await deleteNoteFile(tab, oldTs)
+                    applied.push(id)
+                } else {
+                    skipped.push(id)
+                }
+            } catch {
+                skipped.push(id)
+            }
+        }
+
+        if (applied.length > 0) {
+            markSyncChanged()
+        }
+        peer.lastSeen = Date.now()
+        ctx.body = { ok: true, applied, skipped }
+        ctx.status = 200
+    }
+
+    async function syncUnpairHandler(ctx) {
+        const secret = getHeaderValue(ctx, 'x-notes-sync-secret')
+        const peer = getSyncPeerBySecret(secret)
+        if (!peer) { ctx.status = 401; ctx.body = { error: 'Invalid sync secret' }; return }
+        syncState.peers = syncState.peers.filter(p => p.id !== peer.id)
+        await saveSyncState()
+        ctx.body = { ok: true }
+        ctx.status = 200
+    }
+
+    async function syncManifestHandler(ctx) {
+        if (!syncState || !syncState.enabled) { ctx.status = 403; ctx.body = { error: 'Database sync is disabled' }; return }
+        const peer = getSyncPeerBySecret(getHeaderValue(ctx, 'x-notes-sync-secret'))
+        if (!peer) { ctx.status = 401; ctx.body = { error: 'Invalid sync secret' }; return }
+        peer.lastSeen = Date.now()
+        const remoteIp = String(ctx.ip || '').replace(/^::ffff:/, '')
+        const remotePort = Number(getHeaderValue(ctx, 'x-notes-sync-port'))
+        const remoteProtocol = getHeaderValue(ctx, 'x-notes-sync-https') === '1' ? 'https' : 'http'
+        if (remoteIp && !remoteIp.includes(':') && Number.isFinite(remotePort) && remotePort >= 1 && remotePort <= 65535) {
+            const learnedUrl = `${remoteProtocol}://${remoteIp}:${remotePort}`
+            if (peer.url !== learnedUrl) {
+                peer.url = learnedUrl
+                saveSyncState().catch(() => {})
+            }
+        }
+        ctx.body = await buildSyncManifest()
+        ctx.status = 200
+    }
+
+    async function syncVersionHandler(ctx) {
+        if (!syncState || !syncState.enabled) { ctx.status = 403; ctx.body = { error: 'Database sync is disabled' }; return }
+        const peer = getSyncPeerBySecret(getHeaderValue(ctx, 'x-notes-sync-secret'))
+        if (!peer) { ctx.status = 401; ctx.body = { error: 'Invalid sync secret' }; return }
+        ctx.body = { ok: true, version: syncRevision, at: Date.now() }
+        ctx.status = 200
+    }
+
+    async function syncWaitHandler(ctx) {
+        if (!syncState || !syncState.enabled) { ctx.status = 403; ctx.body = { error: 'Database sync is disabled' }; return }
+        const peer = getSyncPeerBySecret(getHeaderValue(ctx, 'x-notes-sync-secret'))
+        if (!peer) { ctx.status = 401; ctx.body = { error: 'Invalid sync secret' }; return }
+        const since = Number(ctx.query?.version) || 0
+        if (syncRevision !== since) {
+            ctx.body = { ok: true, version: syncRevision, at: Date.now() }
+            ctx.status = 200
+            return
+        }
+        await new Promise(resolve => {
+            let timer = null
+            const wake = () => {
+                if (timer) clearTimeout(timer)
+                syncWaiters.delete(wake)
+                resolve()
+            }
+            timer = setTimeout(wake, 20000)
+            syncWaiters.add(wake)
+        })
+        ctx.body = { ok: true, version: syncRevision, at: Date.now() }
+        ctx.status = 200
+    }
+
+    async function syncNotifyHandler(ctx) {
+        if (!syncState || !syncState.master) { ctx.status = 400; ctx.body = { error: 'Not a paired replica' }; return }
+        if (!syncState.enabled) { ctx.status = 403; ctx.body = { error: 'Database sync is disabled' }; return }
+        const secret = getHeaderValue(ctx, 'x-notes-sync-secret')
+        if (!secret || secret !== syncState.master.secret) {
+            ctx.status = 401
+            ctx.body = { error: 'Invalid sync secret' }
+            return
+        }
+        requestSyncNotify()
+        ctx.status = 202
+        ctx.body = { ok: true, accepted: true }
+    }
+
+    async function syncFileHandler(ctx) {
+        if (!syncState || !syncState.enabled) { ctx.status = 403; ctx.body = { error: 'Database sync is disabled' }; return }
+        const peer = getSyncPeerBySecret(getHeaderValue(ctx, 'x-notes-sync-secret'))
+        if (!peer) { ctx.status = 401; ctx.body = { error: 'Invalid sync secret' }; return }
+        let full
+        try {
+            full = resolveSyncPath(ctx.query?.path)
+        } catch {
+            ctx.status = 400
+            ctx.body = { error: 'Invalid sync path' }
+            return
+        }
+        const stat = await fs.stat(full).catch(() => null)
+        if (!stat || !stat.isFile()) { ctx.status = 404; ctx.body = { error: 'Not found' }; return }
+        ctx.type = path.extname(full) || 'application/octet-stream'
+        ctx.set('content-length', String(stat.size))
+        ctx.body = fss.createReadStream(full)
+        ctx.status = 200
+    }
+
+    async function adminSyncStatus(ctx) {
+        const username = getCurrentUsername(ctx)
+        if (!isHfsAdmin(username)) { ctx.status = 403; ctx.body = { error: 'Admin only' }; return }
+        ctx.body = { ok: true, sync: getSyncStatus() }
+        ctx.status = 200
+    }
+
+    async function adminSyncSettings(ctx) {
+        const username = getCurrentUsername(ctx)
+        if (!isHfsAdmin(username)) { ctx.status = 403; ctx.body = { error: 'Admin only' }; return }
+        const body = await readJsonBody(ctx)
+        syncState.enabled = body.enabled === true
+        await saveSyncState()
+        if (syncState.enabled) startSyncService()
+        else stopSyncService()
+        ctx.body = { ok: true, sync: getSyncStatus() }
+        ctx.status = 200
+    }
+
+    async function adminSyncPair(ctx) {
+        const username = getCurrentUsername(ctx)
+        if (!isHfsAdmin(username)) { ctx.status = 403; ctx.body = { error: 'Admin only' }; return }
+        const body = await readJsonBody(ctx)
+        try {
+            const status = await pairWithMaster(body.code)
+            ctx.body = { ok: true, sync: status }
+            ctx.status = 200
+        } catch (error) {
+            ctx.status = 400
+            ctx.body = { error: String(error && error.message ? error.message : error) }
+        }
+    }
+
+    async function adminSyncUnpair(ctx) {
+        const username = getCurrentUsername(ctx)
+        if (!isHfsAdmin(username)) { ctx.status = 403; ctx.body = { error: 'Admin only' }; return }
+        syncState.master = null
+        syncState.lastSyncAt = 0
+        syncState.lastSyncError = ''
+        lastMasterVersion = null
+        syncPushSupported = true
+        syncPushRetryAt = 0
+        await saveSyncState()
+        if (syncTimer) { clearInterval(syncTimer); syncTimer = null }
+        if (syncVersionPollTimer) { clearInterval(syncVersionPollTimer); syncVersionPollTimer = null }
+        syncWatchActive = false
+        startSyncService()
+        ctx.body = { ok: true, sync: getSyncStatus() }
+        ctx.status = 200
+    }
+
+    async function adminSyncNow(ctx) {
+        const username = getCurrentUsername(ctx)
+        if (!isHfsAdmin(username)) { ctx.status = 403; ctx.body = { error: 'Admin only' }; return }
+        if (!syncState.master) { ctx.status = 400; ctx.body = { error: 'Not paired' }; return }
+        performSync().catch(() => {})
+        ctx.status = 202
+        ctx.body = { ok: true, accepted: true, sync: getSyncStatus() }
+    }
+
     async function adminManageGet(ctx) {
         const username = getCurrentUsername(ctx)
         if (!isHfsAdmin(username)) { ctx.status = 403; ctx.body = { error: 'Admin only' }; return }
@@ -4049,6 +5478,7 @@ exports.init = async api => {
             nextBackupAt: (lastBackupAt && intervalMs) ? (lastBackupAt + intervalMs) : null,
             backupRunning: isBackupRunning,
             backupJob: getBackupJobState(),
+            sync: getSyncStatus(),
             serverTime: Date.now()
         }
         ctx.status = 200
@@ -5261,14 +6691,67 @@ exports.init = async api => {
         else if (ctx.body.includes('</body>')) ctx.body = ctx.body.replace('</body>', tags + '</body>')
     }
 
+    try {
+        startSyncService()
+    } catch {}
+
     return {
+        unload() {
+            stopSyncService()
+            if (syncScheduled) {
+                clearTimeout(syncScheduled)
+                syncScheduled = null
+            }
+        },
         async middleware(ctx) {
             const p = ctx.path
             const method = ctx.method.toUpperCase()
 
+            if (method !== 'GET' && method !== 'HEAD' && p.startsWith(API_BASE) && !p.startsWith(`${API_BASE}sync/`) && !p.startsWith(`${API_BASE}upload`)) {
+                markSyncChanged()
+            }
+
             if (method === 'GET' && (p === '/~/admin' || p === '/~/admin/')) {
                 return () => injectNotesAdminTab(ctx)
             }
+
+            if (method === 'GET' && p === `${API_BASE}tabs`) {
+                maybeSyncOnAccess()
+            }
+
+            if (syncState && syncState.master && syncState.enabled && p.startsWith(ADMIN_API) && !p.startsWith(`${ADMIN_API}sync/`)) {
+                const allowed =
+                    (method === 'GET' && (
+                        p === `${ADMIN_API}manage` ||
+                        p === `${ADMIN_API}backup-status` ||
+                        p === `${ADMIN_API}manage/backup-download`
+                    )) ||
+                    (method === 'POST' && p === `${ADMIN_API}backup`)
+                if (!allowed) {
+                    ctx.status = 403
+                    ctx.body = { error: 'Full mirror mode: database management is disabled. Only database backup is available.' }
+                    return
+                }
+            }
+
+            if (await proxyToMaster(ctx, p, method)) return
+            if (ctx.state && ctx.state.notesOffline) attachOfflineOutboxRecorder(ctx)
+
+            if (p === `${API_BASE}sync/pair` && method === 'POST') { await syncPairHandler(ctx); return }
+            if (p === `${API_BASE}sync/manifest` && method === 'GET') { await syncManifestHandler(ctx); return }
+            if (p === `${API_BASE}sync/version` && method === 'GET') { await syncVersionHandler(ctx); return }
+            if (p === `${API_BASE}sync/wait` && method === 'GET') { await syncWaitHandler(ctx); return }
+            if (p === `${API_BASE}sync/notify` && method === 'POST') { await syncNotifyHandler(ctx); return }
+            if (p === `${API_BASE}sync/push-file` && method === 'POST') { await syncPushFileHandler(ctx); return }
+            if (p === `${API_BASE}sync/apply` && method === 'POST') { await syncApplyHandler(ctx); return }
+            if (p === `${API_BASE}sync/file` && method === 'GET') { await syncFileHandler(ctx); return }
+            if (p === `${API_BASE}sync/unpair` && method === 'POST') { await syncUnpairHandler(ctx); return }
+
+            if (p === `${ADMIN_API}sync/status` && method === 'GET') { await adminSyncStatus(ctx); return }
+            if (p === `${ADMIN_API}sync/settings` && method === 'POST') { await adminSyncSettings(ctx); return }
+            if (p === `${ADMIN_API}sync/pair` && method === 'POST') { await adminSyncPair(ctx); return }
+            if (p === `${ADMIN_API}sync/unpair` && method === 'POST') { await adminSyncUnpair(ctx); return }
+            if (p === `${ADMIN_API}sync/now` && method === 'POST') { await adminSyncNow(ctx); return }
 
             if (p.startsWith('/~/notes/temp/')) {
                 const fileId = p.replace('/~/notes/temp/', '')

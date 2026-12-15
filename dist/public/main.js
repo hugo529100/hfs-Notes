@@ -1862,6 +1862,7 @@ async function uploadFile(file) {
         const esRef = useRef(null);
         const loadNotesAbortControllerRef = useRef(null);
         const reloadActiveNotesRef = useRef(null);
+        const pendingSyncReloadRef = useRef(false);
 
         const scrollToNoteAfterTabSwitchRef = useRef(null);
 
@@ -2290,6 +2291,13 @@ async function uploadFile(file) {
                             setNotes(prev => prev.map(n => ({ ...n, collapsed: true })));
                             // 即使 note 的 collapsed 已經是 true，也強制前端清掉本地展開狀態
                             setCollapseSignal(v => v + 1);
+                        }
+                    } else if (e === 'syncApplied') {
+                        if (globalEditingNoteTs) {
+                            pendingSyncReloadRef.current = true;
+                        } else {
+                            loadTabs();
+                            reloadActiveNotesRef.current?.(activeTabRef.current, false);
                         }
                     } else if (e === 'deleteNote') {
                         setNotes(prev => prev.filter(n => n.ts !== data.ts));
@@ -3032,6 +3040,15 @@ async function uploadFile(file) {
                     const data = await res.json().catch(() => {});
                     if (data && data.warning) setStorageWarning(true);
 
+                    // 鏡像端沒有 master 的 newNote SSE；回退為重新載入，避免 pending note 卡住
+                    if (pendingNoteTsRef.current === pendingTs) {
+                        pendingNoteTsRef.current = null;
+                        if (notesRef.current.some(n => n.ts === pendingTs)) {
+                            setNotes(prev => prev.filter(n => n.ts !== pendingTs));
+                            reloadActiveNotesRef.current?.(currentTab, false);
+                        }
+                    }
+
                     shouldAutoScrollRef.current = true;
                     setTimeout(() => inputRef.current?.focus(), 50);
                 } catch (e) {
@@ -3179,22 +3196,52 @@ async function uploadFile(file) {
             }
         }, []);
 
-        const handleToggleStar = useCallback((ts) => {
-            fetch('/~/api/notes/toggle-star', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ ts, tab: activeTab })
-            }).catch(e => {});
-        }, [activeTab]);
+        const handleToggleStar = useCallback(async (ts) => {
+            const previous = notesRef.current.find(n => n.ts === ts) || searchResults.find(n => n.ts === ts);
+            if (previous) {
+                setNotes(prev => prev.map(n => n.ts === ts ? { ...n, starred: !n.starred } : n));
+                setSearchResults(prev => prev.map(n => n.ts === ts ? { ...n, starred: !n.starred } : n));
+            }
+            try {
+                const res = await fetch('/~/api/notes/toggle-star', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ts, tab: activeTab })
+                });
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+            } catch (e) {
+                if (previous) {
+                    setNotes(prev => prev.map(n => n.ts === ts ? previous : n));
+                    setSearchResults(prev => prev.map(n => n.ts === ts ? previous : n));
+                } else {
+                    reloadActiveNotesRef.current?.(activeTabRef.current, false);
+                }
+            }
+        }, [activeTab, searchResults]);
 
-        const handleToggleCollapse = useCallback((ts) => {
+        const handleToggleCollapse = useCallback(async (ts) => {
             shouldAutoScrollRef.current = false;
-            fetch('/~/api/notes/toggle-collapse', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ ts, tab: activeTab })
-            }).catch(e => {});
-        }, [activeTab]);
+            const previous = notesRef.current.find(n => n.ts === ts) || searchResults.find(n => n.ts === ts);
+            if (previous) {
+                setNotes(prev => prev.map(n => n.ts === ts ? { ...n, collapsed: !n.collapsed } : n));
+                setSearchResults(prev => prev.map(n => n.ts === ts ? { ...n, collapsed: !n.collapsed } : n));
+            }
+            try {
+                const res = await fetch('/~/api/notes/toggle-collapse', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ts, tab: activeTab })
+                });
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+            } catch (e) {
+                if (previous) {
+                    setNotes(prev => prev.map(n => n.ts === ts ? previous : n));
+                    setSearchResults(prev => prev.map(n => n.ts === ts ? previous : n));
+                } else {
+                    reloadActiveNotesRef.current?.(activeTabRef.current, false);
+                }
+            }
+        }, [activeTab, searchResults]);
 
         const handleRenameStart = (tab) => {
             if (isGuest) return;
@@ -4105,11 +4152,24 @@ async function uploadFile(file) {
             );
             if (!confirmed) return;
 
-            fetch('/~/api/notes/delete', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ ts, tab: activeTab })
-            }).catch(e => {});
+            setNotes(prev => prev.filter(n => n.ts !== ts));
+            setSearchResults(prev => prev.filter(n => n.ts !== ts));
+            const cached = tabCacheRef.current[activeTab];
+            if (cached && Array.isArray(cached.notes)) {
+                cached.notes = cached.notes.filter(n => n.ts !== ts);
+            }
+
+            try {
+                const res = await fetch('/~/api/notes/delete', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ts, tab: activeTab })
+                });
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                loadTabs();
+            } catch (e) {
+                reloadActiveNotesRef.current?.(activeTabRef.current, false);
+            }
         };
 
         const moveTab = (tab, direction) => {
@@ -4242,6 +4302,12 @@ async function uploadFile(file) {
                     loadNotesAbortControllerRef.current.abort();
                     loadNotesAbortControllerRef.current = null;
                 }
+            } else if (pendingSyncReloadRef.current) {
+                pendingSyncReloadRef.current = false;
+                setTimeout(() => {
+                    loadTabs();
+                    reloadActiveNotesRef.current?.(activeTabRef.current, false);
+                }, 0);
             }
         }, []);
 

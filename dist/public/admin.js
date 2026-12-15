@@ -18,7 +18,9 @@
         autoSaveInFlight: null,
         autoSaveQueued: false,
         autoSaveStructural: false,
-        busy: false
+        busy: false,
+        mirrorExpanded: false,
+        syncStatus: null
     }
 
     const $ = sel => document.querySelector(sel)
@@ -1357,6 +1359,7 @@
             makeTabOrderSection(),
             makeTabListSection(),
             makeMigrationSection(),
+            makeSyncSection(),
             makeRepairSection(),
             makeBackupsSection(),
             makeSettingsSection(),
@@ -1371,6 +1374,179 @@
         renderGroupedTabs()
         renderBackups()
         renderSettings()
+    }
+
+    function makeSyncSection() {
+        return el('section', { class: 'block' },
+            el('div', { class: 'block-head' },
+                el('h2', { text: 'Database sync' })
+            ),
+            el('div', { class: 'notice' },
+                'Pair this Notes installation with a master server. The master database is authoritative; this server becomes a full mirror. The first sync replaces local notes and attachments with the master copy. Reads and writes are forwarded to the master, while the local database is kept in sync for mirroring.'
+            ),
+            el('div', { id: 'sync-panel' }, el('div', { class: 'empty', text: 'Loading sync status…' }))
+        )
+    }
+
+    async function refreshSyncStatus() {
+        const wrap = $('#sync-panel')
+        if (!wrap) return
+        try {
+            const res = await api('sync/status')
+            renderSyncPanel(res.sync)
+        } catch (e) {
+            wrap.replaceChildren(el('div', { class: 'notice error', text: 'Cannot load sync status: ' + e.message }))
+        }
+    }
+
+    function applyMirrorMode(sync) {
+        const mirror = Boolean(sync && sync.paired && sync.enabled)
+        state.syncStatus = sync || null
+        if (!mirror) state.mirrorExpanded = false
+        document.body.classList.toggle('mirror-mode', mirror)
+        let banner = document.getElementById('mirror-banner')
+        if (banner) banner.remove()
+        banner = null
+        if (mirror) {
+            banner = el('div', { id: 'mirror-banner', class: 'mirror-banner' },
+                el('span', { text: 'Full mirror mode: database management is disabled. Only database backup is available.' }),
+                el('button', {
+                    class: 'small',
+                    type: 'button',
+                    onClick: () => {
+                        state.mirrorExpanded = !state.mirrorExpanded
+                        applyMirrorMode(state.syncStatus)
+                    }
+                }, state.mirrorExpanded ? 'Hide disabled sections' : 'Show disabled sections')
+            )
+            const app = $('#app')
+            const firstSection = app && app.querySelector('section.block')
+            if (app) app.insertBefore(banner, firstSection || null)
+        }
+
+        for (const section of document.querySelectorAll('#app section.block')) {
+            const title = section.querySelector('.block-head h2')?.textContent || ''
+            if (title === 'Database sync') continue
+            if (title === 'Backups') {
+                section.classList.remove('mirror-collapsed')
+                section.querySelectorAll('button').forEach(btn => {
+                    const label = btn.textContent.trim()
+                    if (label !== 'Rollback' && label !== 'Delete') return
+                    if (mirror) {
+                        if (btn.dataset.mirrorDisabled === undefined) {
+                            btn.dataset.mirrorDisabled = btn.disabled ? '1' : '0'
+                        }
+                        btn.disabled = true
+                    } else if (btn.dataset.mirrorDisabled !== undefined) {
+                        btn.disabled = btn.dataset.mirrorDisabled === '1'
+                        delete btn.dataset.mirrorDisabled
+                    }
+                })
+                continue
+            }
+            section.classList.toggle('mirror-disabled', mirror)
+            section.classList.toggle('mirror-collapsed', mirror && !state.mirrorExpanded)
+            if ('inert' in section) section.inert = mirror
+        }
+    }
+
+    function renderSyncPanel(sync) {
+        const wrap = $('#sync-panel')
+        if (!wrap || !sync) return
+        applyMirrorMode(sync)
+        wrap.replaceChildren()
+
+        wrap.append(el('div', { class: 'sync-code-row' },
+            el('span', { class: 'small-muted', text: 'This server code' }),
+            el('span', { class: 'sync-code', text: sync.code || '------' })
+        ))
+
+        const enabledInput = el('input', { type: 'checkbox', checked: sync.enabled === true })
+        enabledInput.addEventListener('change', async () => {
+            setBusy(true)
+            setStatus(enabledInput.checked ? 'Enabling database sync…' : 'Disabling database sync…')
+            try {
+                await api('sync/settings', { method: 'POST', body: { enabled: enabledInput.checked } })
+                await load()
+                setStatus(enabledInput.checked ? 'Database sync enabled' : 'Database sync disabled')
+            } catch (e) {
+                setStatus('Sync setting failed: ' + e.message, true)
+            } finally {
+                setBusy(false)
+            }
+        })
+        wrap.append(el('label', { class: 'sync-toggle' }, enabledInput, ' Enable database sync'))
+
+        if (sync.paired && sync.master) {
+            wrap.append(el('div', { class: 'sync-paired' },
+                el('div', {}, 'Paired master: ', el('strong', { text: sync.master.name || 'Master' }), ' · ', el('span', { class: 'small-muted', text: sync.master.code || '' })),
+                el('div', { class: 'small-muted', text: sync.master.url || '' }),
+                el('div', { class: 'small-muted', text: 'Last sync: ' + (sync.lastSyncAt ? formatDate(sync.lastSyncAt) : 'not yet') + (sync.lastSyncError ? ' · Error: ' + sync.lastSyncError : '') }),
+                (sync.offline || sync.outbox > 0) ? el('div', { class: 'sync-offline' },
+                    'Master is offline. This server is running on its local mirror.' +
+                    (sync.outbox > 0 ? ` ${sync.outbox} local change(s) queued for the next connection.` : '')
+                ) : null,
+                el('div', { class: 'row-actions sync-actions' },
+                    el('button', { class: 'small', onClick: async () => {
+                        try {
+                            await api('sync/now', { method: 'POST', body: {} })
+                            setStatus('Sync started')
+                            setTimeout(() => refreshSyncStatus(), 800)
+                        } catch (e) { setStatus('Sync failed: ' + e.message, true) }
+                    } }, 'Sync now'),
+                    el('button', { class: 'small danger', onClick: async () => {
+                        setBusy(true)
+                        try {
+                            await api('sync/unpair', { method: 'POST', body: {} })
+                            await load()
+                            setStatus('Unpaired from master')
+                        } catch (e) { setStatus('Unpair failed: ' + e.message, true) }
+                        finally { setBusy(false) }
+                    } }, 'Unpair')
+                )
+            ))
+            return
+        }
+
+        const codeInput = el('input', {
+            type: 'text',
+            class: 'sync-code-input',
+            placeholder: 'Master 6-digit code',
+            inputmode: 'numeric',
+            maxlength: '6',
+            value: ''
+        })
+        const pairButton = el('button', { class: 'primary' }, 'Pair with master')
+        pairButton.addEventListener('click', async () => {
+            const code = String(codeInput.value || '').trim()
+            if (!/^\d{6}$/.test(code)) {
+                setStatus('Enter the master six-digit code', true)
+                return
+            }
+            setBusy(true)
+            setStatus('Pairing with master…')
+            try {
+                await api('sync/pair', { method: 'POST', body: { code } })
+                await load()
+                setStatus('Paired. Full mirror sync has started.')
+                setTimeout(() => refreshSyncStatus(), 2000)
+                setTimeout(() => refreshSyncStatus(), 5000)
+            } catch (e) {
+                setStatus('Pairing failed: ' + e.message, true)
+            } finally {
+                setBusy(false)
+            }
+        })
+
+        wrap.append(el('div', { class: 'sync-pair-form' },
+            el('div', { class: 'migration-field' }, el('label', { text: 'Master code' }), codeInput),
+            el('div', { class: 'migration-field migration-action' }, pairButton)
+        ))
+        wrap.append(el('div', { class: 'small-muted sync-hint' },
+            sync.peers > 0
+                ? `${sync.peers} replica(s) currently paired to this master. Full sync happens on first pairing; afterwards replicas sync when Notes is opened or Sync now is used.`
+                : `Discovered servers on LAN: ${(sync.discovered || []).length}. The first sync copies everything; afterwards sync runs when the Notes panel is opened or Sync now is used.`
+        ))
     }
 
     async function load() {
@@ -1409,6 +1585,7 @@
             }
 
             render()
+            refreshSyncStatus().catch(() => {})
 
             state.backupJob = data.backupJob || null
             if (data.backupJob && data.backupJob.running) {
