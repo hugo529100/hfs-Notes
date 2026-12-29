@@ -89,13 +89,14 @@
     // ===== [/新增] =====
 
     let isGuest = false;
+    let currentSnapUser = '';
     let publicTabsList = [];
 
     async function checkAccess() {
         try {
             const res = await fetch('/~/api/notes/check');
             const data = await res.json();
-            isGuest = data.isGuest || false;
+            if (!currentSnapUser) isGuest = data.isGuest || false;
             publicTabsList = data.publicTabs || [];
             return data.allowed;
         } catch { return false; }
@@ -365,7 +366,7 @@ async function uploadFile(file) {
         const hasMoreContent = note.hasMore !== undefined ? note.hasMore : (note.m ? note.m.length > 200 : false);
         const initialFullContent = note.m || null;
 
-        const { username } = HFS.useSnapState();
+        const { username, isAdmin } = HFS.useSnapState();
         const [editing, setEditing] = useState(false);
         const [editVal, setEditVal] = useState('');
         const inputRef = useRef(null);
@@ -389,7 +390,7 @@ async function uploadFile(file) {
         const lastTapRef = useRef(0);
         const tapTimerRef = useRef(null);
 
-        const isAdminUser = username === 'admin';
+        const isAdminUser = isAdmin === true || username === 'admin';
         const isOwner = username && (isAdminUser || username === u);
         const currentGuest = isGuest;
         const effectiveTab = tabName || activeTab;
@@ -1894,9 +1895,10 @@ async function uploadFile(file) {
 
         try {
             const snap = HFS.useSnapState();
-            if (snap && snap.username) {
-                pendingUsernameRef.current = snap.username;
-            }
+            const snapUser = snap && snap.username ? String(snap.username) : '';
+            currentSnapUser = snapUser;
+            pendingUsernameRef.current = snapUser || 'Guest';
+            isGuest = !snapUser;
         } catch {}
 
         const categoryList = useMemo(() => {
@@ -3486,7 +3488,7 @@ async function uploadFile(file) {
                         setActiveTab(tabsList[0]);
                     }
 
-                    if (data.isGuest !== undefined) {
+                    if (data.isGuest !== undefined && !currentSnapUser) {
                         isGuest = data.isGuest;
                     }
                 })

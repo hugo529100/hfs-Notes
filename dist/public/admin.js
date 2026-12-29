@@ -23,7 +23,9 @@
         syncStatus: null
     }
 
-    const $ = sel => document.querySelector(sel)
+    let root = null
+    const standalone = Boolean(window.__notesAdminStandalone)
+    const $ = sel => (root || document).querySelector(sel)
 
     function el(tag, props, ...children) {
         const node = document.createElement(tag)
@@ -75,7 +77,8 @@
 
     function setBusy(busy) {
         state.busy = busy
-        document.body.classList.toggle('loading', busy)
+        if (root) root.classList.toggle('loading', busy)
+        else if (standalone) document.body.classList.toggle('loading', busy)
     }
 
     function escapeAttr(value) {
@@ -872,7 +875,7 @@
     }
 
     function clearDragClasses() {
-        document.querySelectorAll('.dragging, .drop-target').forEach(row => row.classList.remove('dragging', 'drop-target'))
+        if (root) root.querySelectorAll('.dragging, .drop-target').forEach(row => row.classList.remove('dragging', 'drop-target'))
     }
 
     // ============================================
@@ -1176,7 +1179,7 @@
     }
 
     function applyBackupButtonState() {
-        const button = document.getElementById('manual-backup-btn')
+        const button = $('#manual-backup-btn')
         if (!button) return
         button.classList.toggle('backup-running', !!state.backupRunning)
         button.setAttribute('aria-busy', state.backupRunning ? 'true' : 'false')
@@ -1313,7 +1316,7 @@
 
     async function saveSettings() {
         const settings = {}
-        document.querySelectorAll('#settings-form [data-key]').forEach(input => {
+        $('#settings-form')?.querySelectorAll('[data-key]').forEach(input => {
             const key = input.dataset.key
             const type = input.dataset.type
             if (type === 'boolean') settings[key] = input.checked
@@ -1339,7 +1342,9 @@
     // Page
     // ============================================
     function render() {
+        if (!root) return
         const app = $('#app')
+        if (!app) return
         app.replaceChildren()
 
         const data = state.data
@@ -1400,16 +1405,18 @@
     }
 
     function applyMirrorMode(sync) {
+        if (!root && !standalone) return
         const mirror = Boolean(sync && sync.paired && sync.enabled)
         state.syncStatus = sync || null
         if (!mirror) state.mirrorExpanded = false
-        document.body.classList.toggle('mirror-mode', mirror)
-        let banner = document.getElementById('mirror-banner')
+        if (root) root.classList.toggle('mirror-mode', mirror)
+        else if (standalone) document.body.classList.toggle('mirror-mode', mirror)
+        let banner = root ? root.querySelector('#mirror-banner') : document.getElementById('mirror-banner')
         if (banner) banner.remove()
         banner = null
         if (mirror) {
             banner = el('div', { id: 'mirror-banner', class: 'mirror-banner' },
-                el('span', { text: 'Full mirror mode: database management is disabled. Only database backup is available.' }),
+                el('span', { text: 'Full mirror mode: database management and local backups are disabled. The master server handles backups.' }),
                 el('button', {
                     class: 'small',
                     type: 'button',
@@ -1424,26 +1431,9 @@
             if (app) app.insertBefore(banner, firstSection || null)
         }
 
-        for (const section of document.querySelectorAll('#app section.block')) {
+        for (const section of (root || document).querySelectorAll('#app section.block')) {
             const title = section.querySelector('.block-head h2')?.textContent || ''
             if (title === 'Database sync') continue
-            if (title === 'Backups') {
-                section.classList.remove('mirror-collapsed')
-                section.querySelectorAll('button').forEach(btn => {
-                    const label = btn.textContent.trim()
-                    if (label !== 'Rollback' && label !== 'Delete') return
-                    if (mirror) {
-                        if (btn.dataset.mirrorDisabled === undefined) {
-                            btn.dataset.mirrorDisabled = btn.disabled ? '1' : '0'
-                        }
-                        btn.disabled = true
-                    } else if (btn.dataset.mirrorDisabled !== undefined) {
-                        btn.disabled = btn.dataset.mirrorDisabled === '1'
-                        delete btn.dataset.mirrorDisabled
-                    }
-                })
-                continue
-            }
             section.classList.toggle('mirror-disabled', mirror)
             section.classList.toggle('mirror-collapsed', mirror && !state.mirrorExpanded)
             if ('inert' in section) section.inert = mirror
@@ -1596,6 +1586,7 @@
             }
         } catch (e) {
             const app = $('#app')
+            if (!app) throw e
             app.replaceChildren(el('div', { class: 'block' },
                 el('h1', { text: 'Notes database management' }),
                 el('div', { class: 'notice error' },
@@ -1615,9 +1606,29 @@
         load().catch(() => {})
     }
 
-    if (document.readyState === 'loading') {
-        window.addEventListener('DOMContentLoaded', start)
-    } else {
+    function mount(container) {
+        if (!container) return
+        if (root === container) return
+        if (root) unmount()
+        root = container
         start()
+    }
+
+    function unmount(container) {
+        if (container && root !== container) return
+        try { cancelScheduledAutoSave() } catch {}
+        try { stopBackupPolling() } catch {}
+        if (root) {
+            root.replaceChildren()
+            root.classList.remove('loading', 'mirror-mode')
+        }
+        root = null
+    }
+
+    window.NotesAdmin = { mount, unmount }
+
+    if (standalone) {
+        const container = document.getElementById('app')
+        if (container) mount(container)
     }
 })()

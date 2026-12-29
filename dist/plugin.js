@@ -1,10 +1,12 @@
-exports.version = 6.0
+exports.version = 6.2
 exports.depend = [{ "repo": "rejetto/thumbnails", "version": 4 }]
 exports.description = "A lightweight, convenient note-taking tool built into HFS with multi-tab support, real-time sync, auto-backup, pagination, TXT export, progressive loading, GIF video thumbnails, and unified temp file management."
 exports.apiRequired = 8.87
 exports.repo = "hugo529100/hfs-Notes"
 exports.frontend_js = ['main.js']
 exports.frontend_css = ['style.css']
+exports.admin_js = ['admin.js', 'admin-native.js']
+exports.admin_css = ['admin-native.css']
 
 exports.config = {
     config_tab: {
@@ -1590,11 +1592,31 @@ exports.init = async api => {
         return result
     }
 
+    const syncHashCache = new Map()
+    async function syncFileHash(full, stat) {
+        const key = `${full}|${stat.size}|${stat.mtimeMs}`
+        const cached = syncHashCache.get(key)
+        if (cached) return cached
+        const hash = await new Promise((resolve, reject) => {
+            const digest = crypto.createHash('sha256')
+            const stream = fss.createReadStream(full)
+            stream.on('data', chunk => digest.update(chunk))
+            stream.on('error', reject)
+            stream.on('end', () => resolve(digest.digest('hex')))
+        })
+        if (syncHashCache.size > 20000) syncHashCache.clear()
+        syncHashCache.set(key, hash)
+        return hash
+    }
+
     async function buildSyncManifest() {
         const files = []
         const local = await collectSyncFiles()
         for (const [relativePath, stat] of local) {
-            files.push({ path: relativePath, size: stat.size, mtimeMs: stat.mtimeMs })
+            const full = resolveSyncPath(relativePath)
+            let hash = ''
+            try { hash = await syncFileHash(full, stat) } catch {}
+            files.push({ path: relativePath, size: stat.size, mtimeMs: stat.mtimeMs, hash })
         }
         return {
             ok: true,
@@ -1706,9 +1728,18 @@ exports.init = async api => {
                 body: Buffer.from(JSON.stringify({ ops })),
                 timeout: 120000
             })
-            if (response.status !== 200 || !response.data) throw new Error(response.data?.error || `apply HTTP ${response.status}`)
-            const done = [...(response.data.applied || []), ...(response.data.skipped || [])]
-            if (done.length > 0) await removeSyncOutboxOps(done)
+            if (response.status !== 200 || !response.data) {
+                const reasons = Array.isArray(response.data?.failed) ? response.data.failed.map(item => item.reason).join('; ') : ''
+                throw new Error((response.data?.error || `apply HTTP ${response.status}`) + (reasons ? ': ' + reasons : ''))
+            }
+            const appliedIds = Array.isArray(response.data.applied) ? response.data.applied : []
+            if (Array.isArray(response.data.failed) && response.data.failed.length > 0) {
+                throw new Error('Master rejected incomplete sync items: ' + response.data.failed.map(item => item.reason).join('; '))
+            }
+            if (appliedIds.length !== ops.length) {
+                throw new Error(`Master confirmed ${appliedIds.length} of ${ops.length} changes; keeping the local outbox intact`)
+            }
+            await removeSyncOutboxOps(appliedIds)
             syncMasterOffline = false
             return true
         } catch (error) {
@@ -1960,6 +1991,105 @@ exports.init = async api => {
         }, 120)
     }
 
+    async function syncFileDigest(full) {
+        return new Promise((resolve, reject) => {
+            const digest = crypto.createHash('sha256')
+            const stream = fss.createReadStream(full)
+            stream.on('data', chunk => digest.update(chunk))
+            stream.on('error', reject)
+            stream.on('end', () => resolve(digest.digest('hex')))
+        })
+    }
+
+    async function validateMirrorDataset(manifestTabList, onlyTabs = null) {
+        const failures = []
+        let tabs = Array.isArray(manifestTabList)
+            ? manifestTabList.map(item => String(item && item.name || '')).filter(Boolean)
+            : getTabs()
+        if (onlyTabs && onlyTabs.size > 0) tabs = tabs.filter(tab => onlyTabs.has(tab))
+        for (const tab of tabs) {
+            const indexPath = path.join(getTabDir(tab), '_index.json')
+            let index = { notes: {} }
+            try {
+                index = JSON.parse(await fs.readFile(indexPath, 'utf8'))
+            } catch (error) {
+                if (error && error.code !== 'ENOENT') failures.push(`${tab}: invalid index`)
+                continue
+            }
+            const notes = index && index.notes && typeof index.notes === 'object' ? index.notes : {}
+            for (const ts of Object.keys(notes)) {
+                const notePath = getNoteFilePath(tab, ts)
+                const stat = await fs.stat(notePath).catch(() => null)
+                if (!stat || !stat.isFile()) { failures.push(`${tab}/${ts}: missing note content`); continue }
+                const content = await fs.readFile(notePath, 'utf8').catch(() => null)
+                if (content === null) { failures.push(`${tab}/${ts}: unreadable note content`); continue }
+                const referenced = []
+                for (const id of extractImageIds(content)) referenced.push(path.join(getTabImgDir(tab), id))
+                for (const id of extractMovIds(content)) referenced.push(path.join(getTabMovDir(tab), id))
+                for (const id of extractAttIds(content)) referenced.push(path.join(getTabAttDir(tab), id))
+                for (const full of referenced) {
+                    const fileStat = await fs.stat(full).catch(() => null)
+                    if (!fileStat || !fileStat.isFile() || fileStat.size === 0) {
+                        failures.push(`${tab}/${ts}: missing attachment ${path.basename(full)}`)
+                    }
+                }
+            }
+        }
+        if (failures.length > 0) {
+            throw new Error(`Mirror integrity check failed (${failures.length}): ${failures.slice(0, 5).join('; ')}`)
+        }
+    }
+
+    async function applyStagedSync(staged, deletions) {
+        const rollbackRoot = path.join(storage, '.sync-rollback')
+        const moved = []
+        const backupFor = (relativePath) => path.join(rollbackRoot, ...String(relativePath).split('/'))
+        try {
+            for (const item of staged) {
+                const backup = backupFor(item.relativePath)
+                const hadExisting = await fs.stat(item.full).then(stat => stat.isFile()).catch(() => false)
+                if (hadExisting) {
+                    await ensureDir(path.dirname(backup))
+                    await fs.unlink(backup).catch(() => {})
+                    await fs.rename(item.full, backup)
+                }
+                moved.push({ full: item.full, backup: hadExisting ? backup : null, created: !hadExisting })
+                await ensureDir(path.dirname(item.full))
+                await fs.rename(item.stage, item.full)
+                const mtime = new Date(Number(item.mtimeMs) || Date.now())
+                await fs.utimes(item.full, mtime, mtime).catch(() => {})
+            }
+            for (const relativePath of deletions) {
+                const full = resolveSyncPath(relativePath)
+                const exists = await fs.stat(full).then(stat => stat.isFile()).catch(() => false)
+                if (!exists) continue
+                const backup = backupFor(relativePath)
+                await ensureDir(path.dirname(backup))
+                await fs.unlink(backup).catch(() => {})
+                await fs.rename(full, backup)
+                moved.push({ full, backup, created: false })
+            }
+            return async () => {
+                for (const item of [...moved].reverse()) {
+                    await fs.unlink(item.full).catch(() => {})
+                    if (item.backup) {
+                        await ensureDir(path.dirname(item.full))
+                        await fs.rename(item.backup, item.full).catch(() => {})
+                    }
+                }
+            }
+        } catch (error) {
+            for (const item of [...moved].reverse()) {
+                await fs.unlink(item.full).catch(() => {})
+                if (item.backup) {
+                    await ensureDir(path.dirname(item.full))
+                    await fs.rename(item.backup, item.full).catch(() => {})
+                }
+            }
+            throw error
+        }
+    }
+
     async function performSync(forceNotify = false) {
         if (!syncState || !syncState.enabled || !syncState.master) return { ok: false, reason: 'not-paired' }
         if (syncRunning) return { ok: false, reason: 'busy' }
@@ -1969,6 +2099,7 @@ exports.init = async api => {
         let deleted = 0
         let configChanged = false
         try {
+            await syncOutboxQueue.catch(() => {})
             const pendingOps = await loadSyncOutbox()
             if (pendingOps.length > 0) {
                 if (syncMasterOffline) {
@@ -1999,36 +2130,66 @@ exports.init = async api => {
             const mirrorAccounts = manifest.accountsIncluded === true
                 || manifest.files.some(file => String(file.path).startsWith('accounts/'))
             const local = await collectSyncFiles()
+            const stageRoot = path.join(storage, '.sync-stage')
+            const rollbackRoot = path.join(storage, '.sync-rollback')
+            await fs.rm(stageRoot, { recursive: true, force: true })
+            await fs.rm(rollbackRoot, { recursive: true, force: true })
+            const staged = []
+            const deletions = []
 
             for (const [relativePath, file] of remote) {
                 const current = local.get(relativePath)
                 if (current && current.size === file.size && Math.abs(current.mtimeMs - file.mtimeMs) < 2) continue
                 const full = resolveSyncPath(relativePath)
-                await ensureDir(path.dirname(full))
-                const tmp = `${full}.sync-tmp-${process.pid}-${Date.now()}`
+                const stage = path.join(stageRoot, ...relativePath.split('/'))
+                await ensureDir(path.dirname(stage))
                 try {
-                    await downloadSyncFile(`${master.url}${API_BASE}sync/file?path=${encodeURIComponent(relativePath)}`, tmp, {
+                    await downloadSyncFile(`${master.url}${API_BASE}sync/file?path=${encodeURIComponent(relativePath)}`, stage, {
                         'x-notes-sync-secret': master.secret
                     })
-                    await fs.unlink(full).catch(() => {})
-                    await fs.rename(tmp, full)
-                    const mtime = new Date(Number(file.mtimeMs) || Date.now())
-                    await fs.utimes(full, mtime, mtime).catch(() => {})
+                    const stagedStat = await fs.stat(stage)
+                    if (stagedStat.size !== file.size) {
+                        throw new Error(`Size mismatch for ${relativePath}: expected ${file.size}, got ${stagedStat.size}`)
+                    }
+                    if (file.hash) {
+                        const actualHash = await syncFileDigest(stage)
+                        if (actualHash !== file.hash) throw new Error(`Hash mismatch for ${relativePath}`)
+                    }
+                    staged.push({ relativePath, full, stage, mtimeMs: file.mtimeMs })
                     downloaded++
                 } catch (error) {
-                    await fs.unlink(tmp).catch(() => {})
-                    throw error
+                    await fs.unlink(stage).catch(() => {})
+                    throw new Error(`Incomplete sync download for ${relativePath}: ${error.message || error}`)
                 }
             }
 
             for (const relativePath of local.keys()) {
                 if (remote.has(relativePath)) continue
                 if (relativePath.startsWith('accounts/') && !mirrorAccounts) continue
-                try {
-                    await fs.unlink(resolveSyncPath(relativePath))
-                    deleted++
-                } catch {}
+                deletions.push(relativePath)
             }
+
+            const rollback = await applyStagedSync(staged, deletions)
+            try {
+                const affectedTabs = new Set()
+                for (const item of staged) {
+                    const match = /^tabs\/([^/]+)\//.exec(item.relativePath)
+                    if (match) affectedTabs.add(match[1])
+                }
+                for (const relativePath of deletions) {
+                    const match = /^tabs\/([^/]+)\//.exec(relativePath)
+                    if (match) affectedTabs.add(match[1])
+                }
+                await validateMirrorDataset(Array.isArray(manifest.tabList) ? manifest.tabList : null, affectedTabs)
+            } catch (error) {
+                await rollback()
+                await fs.rm(rollbackRoot, { recursive: true, force: true }).catch(() => {})
+                await fs.rm(stageRoot, { recursive: true, force: true }).catch(() => {})
+                throw error
+            }
+            await fs.rm(rollbackRoot, { recursive: true, force: true }).catch(() => {})
+            await fs.rm(stageRoot, { recursive: true, force: true }).catch(() => {})
+            deleted += deletions.length
 
             // 移除同步後留下的空目錄，避免自我修復把已刪除的 tab 又註冊回來
             for (const root of ['tabs', 'img', 'mov', 'att', 'thumb', 'accounts']) {
@@ -2150,11 +2311,10 @@ exports.init = async api => {
                     pathname === `${ADMIN_API}manage` ||
                     pathname === `${ADMIN_API}backup-status` ||
                     pathname === `${ADMIN_API}manage/backup-download`
-                )) ||
-                (method === 'POST' && pathname === `${ADMIN_API}backup`)
+                ))
             if (!allowed) {
                 ctx.status = 403
-                ctx.body = { error: 'Full mirror mode: database management is disabled. Only database backup is available.' }
+                ctx.body = { error: 'Full mirror mode: database management and local backups are disabled. The master server handles backups.' }
                 return true
             }
         }
@@ -4087,7 +4247,7 @@ exports.init = async api => {
 
         const note = await getNoteWithContent(tab, ts)
         if (!note) { ctx.status = 404; return }
-        if (username !== 'admin' && note.u !== username) { ctx.status = 403; return }
+        if (!isHfsAdmin(username) && note.u !== username) { ctx.status = 403; return }
 
         const sanitizedM = sanitizeForDb(m)
         if (!sanitizedM) {
@@ -4207,7 +4367,7 @@ exports.init = async api => {
 
         const note = await getNoteWithContent(tab, ts)
         if (!note) { ctx.status = 404; return }
-        if (username !== 'admin' && note.u !== username) { ctx.status = 403; return }
+        if (!isHfsAdmin(username) && note.u !== username) { ctx.status = 403; return }
 
         const newStarred = !(note.starred || false)
         if (ctx.state && ctx.state.notesOffline) {
@@ -4290,7 +4450,7 @@ exports.init = async api => {
 
         const note = await getNoteWithContent(tab, ts)
         if (!note) { ctx.status = 404; return }
-        if (username !== 'admin' && note.u !== username) { ctx.status = 403; return }
+        if (!isHfsAdmin(username) && note.u !== username) { ctx.status = 403; return }
 
         if (note.m) {
             const imgIds = extractImageIds(note.m)
@@ -5261,6 +5421,242 @@ exports.init = async api => {
         peer.lastSeen = Date.now()
         ctx.body = { ok: true, applied, skipped }
         ctx.status = 200
+    }
+
+    async function syncApplyHandlerSafe(ctx) {
+        if (!syncState || !syncState.enabled) { ctx.status = 403; ctx.body = { error: 'Database sync is disabled' }; return }
+        const peer = getSyncPeerBySecret(getHeaderValue(ctx, 'x-notes-sync-secret'))
+        if (!peer) { ctx.status = 401; ctx.body = { error: 'Invalid sync secret' }; return }
+        const body = await readJsonBody(ctx)
+        const ops = Array.isArray(body.ops) ? body.ops : []
+        if (ops.length === 0) { ctx.status = 200; ctx.body = { ok: true, applied: [], failed: [] }; return }
+        const tabs = new Set(getTabs())
+        const failed = []
+
+        const attachmentExists = async (full) => {
+            const stat = await fs.stat(full).catch(() => null)
+            return Boolean(stat && stat.isFile() && stat.size > 0)
+        }
+        const validateContentAttachments = async (tab, content) => {
+            for (const id of extractImageIds(content)) {
+                if (!await attachmentExists(path.join(getTabImgDir(tab), id))) return `missing image ${id}`
+            }
+            for (const id of extractMovIds(content)) {
+                if (!await attachmentExists(path.join(getTabMovDir(tab), id))) return `missing video ${id}`
+            }
+            for (const id of extractAttIds(content)) {
+                if (!await attachmentExists(path.join(getTabAttDir(tab), id))) return `missing attachment ${id}`
+            }
+            return ''
+        }
+
+        for (const op of ops) {
+            const id = String(op && op.id || '')
+            const tab = String(op && op.tab || '')
+            let reason = ''
+            if (!id) reason = 'missing operation id'
+            else if (!tabs.has(tab)) reason = 'tab not found'
+            else if (!['add', 'update', 'delete', 'star', 'collapse', 'rename'].includes(op.type)) reason = 'unsupported operation'
+            else if (op.type === 'add') {
+                if (!op.ts || !op.m || Number.isNaN(new Date(String(op.ts)).getTime())) reason = 'invalid add operation'
+                else reason = await validateContentAttachments(tab, String(op.m))
+            } else if (op.type === 'update') {
+                if (!op.m) reason = 'empty update'
+                else reason = await validateContentAttachments(tab, String(op.m))
+            } else if (op.type === 'rename' && (!op.oldTs || !op.newTs)) reason = 'invalid rename'
+            if (reason) failed.push({ id, reason })
+        }
+        if (failed.length > 0) {
+            ctx.status = 409
+            ctx.body = { error: 'Sync batch was not applied because some items are incomplete', failed }
+            return
+        }
+
+        const backupRoot = path.join(storage, `.sync-apply-backup-${process.pid}-${Date.now()}`)
+        let backupReady = false
+        try {
+            await ensureDir(backupRoot)
+            if (await fs.stat(TABS_DIR).then(stat => stat.isDirectory()).catch(() => false)) {
+                await fs.cp(TABS_DIR, path.join(backupRoot, 'tabs'), { recursive: true })
+            }
+            if (await fs.stat(ACCOUNTS_DIR).then(stat => stat.isDirectory()).catch(() => false)) {
+                await fs.cp(ACCOUNTS_DIR, path.join(backupRoot, 'accounts'), { recursive: true })
+            }
+            backupReady = true
+        } catch (error) {
+            ctx.status = 500
+            ctx.body = { error: 'Unable to prepare atomic sync commit: ' + (error.message || error) }
+            return
+        }
+
+        const applied = []
+        const notifications = []
+        const cleanupAttachments = new Set()
+        const userForCopy = (op) => String(op.u || peer.name || 'Replica')
+        const uniqueTs = async (tab, base, index) => {
+            let date = new Date(String(base || ''))
+            if (Number.isNaN(date.getTime())) date = new Date()
+            for (let guard = 0; guard < 86400; guard++) {
+                const candidate = date.toISOString()
+                if (!index.notes[candidate]) return candidate
+                date = new Date(date.getTime() + 1000)
+            }
+            throw new Error('No available timestamp for conflict copy')
+        }
+        let notesChanged = false
+
+        try {
+            for (const op of ops) {
+                const id = String(op.id)
+                const tab = String(op.tab)
+                if (op.type === 'add') {
+                    const index = await loadTabIndex(tab)
+                    const originalTs = String(op.ts)
+                    const ts = index.notes[originalTs] ? await uniqueTs(tab, op.at || originalTs, index) : originalTs
+                    await addNoteToTab(tab, ts, {
+                        m: String(op.m),
+                        u: userForCopy(op),
+                        starred: op.starred === true,
+                        collapsed: op.collapsed === true
+                    })
+                    notifications.push({ event: 'newNote', data: { ts, tab, u: userForCopy(op), m: String(op.m), starred: op.starred === true, collapsed: op.collapsed === true } })
+                    notesChanged = true
+                    applied.push(id)
+                } else if (op.type === 'update') {
+                    const ts = String(op.ts)
+                    const content = String(op.m)
+                    const note = await getNoteWithContent(tab, ts)
+                    const noteStat = await fs.stat(getNoteFilePath(tab, ts)).catch(() => null)
+                    const masterNewer = noteStat && noteStat.mtimeMs > Number(op.at || 0)
+                    if (!note || masterNewer) {
+                        const index = await loadTabIndex(tab)
+                        const copyTs = await uniqueTs(tab, op.at || ts, index)
+                        const u = userForCopy(op)
+                        await addNoteToTab(tab, copyTs, { m: content, u, starred: false, collapsed: false })
+                        notifications.push({ event: 'newNote', data: { ts: copyTs, tab, u, m: content, starred: false, collapsed: false, conflictCopy: true } })
+                        notesChanged = true
+                        applied.push(id)
+                    } else {
+                        const oldIds = {
+                            img: extractImageIds(note.m), mov: extractMovIds(note.m), att: extractAttIds(note.m)
+                        }
+                        const newIds = {
+                            img: extractImageIds(content), mov: extractMovIds(content), att: extractAttIds(content)
+                        }
+                        await updateNoteInTab(tab, ts, {
+                            m: content,
+                            u: note.u,
+                            starred: note.starred || false,
+                            collapsed: note.collapsed || false
+                        })
+                        for (const imgId of oldIds.img.filter(value => !newIds.img.includes(value))) {
+                            cleanupAttachments.add(`img:${imgId}`)
+                            cleanupAttachments.add(`thumb:${imgId}`)
+                        }
+                        for (const movId of oldIds.mov.filter(value => !newIds.mov.includes(value))) cleanupAttachments.add(`mov:${movId}`)
+                        for (const attId of oldIds.att.filter(value => !newIds.att.includes(value))) cleanupAttachments.add(`att:${attId}`)
+                        notifications.push({ event: 'updateNote', data: { ts, tab, m: content, starred: note.starred || false, collapsed: note.collapsed || false } })
+                        notesChanged = true
+                        applied.push(id)
+                    }
+                } else if (op.type === 'delete') {
+                    const ts = String(op.ts)
+                    const note = await getNoteWithContent(tab, ts)
+                    const noteStat = await fs.stat(getNoteFilePath(tab, ts)).catch(() => null)
+                    if (note && !(noteStat && noteStat.mtimeMs > Number(op.at || 0))) {
+                        for (const imgId of extractImageIds(note.m)) {
+                            cleanupAttachments.add(`img:${imgId}`)
+                            cleanupAttachments.add(`thumb:${imgId}`)
+                        }
+                        for (const movId of extractMovIds(note.m)) cleanupAttachments.add(`mov:${movId}`)
+                        for (const attId of extractAttIds(note.m)) cleanupAttachments.add(`att:${attId}`)
+                        await deleteNoteFromTab(tab, ts)
+                        notifications.push({ event: 'deleteNote', data: { ts, tab } })
+                        notesChanged = true
+                    }
+                    applied.push(id)
+                } else if (op.type === 'star') {
+                    const ts = String(op.ts)
+                    const note = await getNoteWithContent(tab, ts)
+                    if (note) {
+                        await updateNoteInTab(tab, ts, { u: note.u, starred: op.starred === true, collapsed: note.collapsed || false })
+                        notifications.push({ event: 'toggleStar', data: { ts, tab, starred: op.starred === true } })
+                    }
+                    applied.push(id)
+                } else if (op.type === 'collapse') {
+                    const ts = String(op.ts)
+                    const note = await getNoteWithContent(tab, ts)
+                    if (note) {
+                        const collapsed = op.collapsed === true
+                        const opUser = String(op.username || '')
+                        if (opUser && !isHfsAdmin(opUser)) {
+                            await updateAccountCollapse(opUser, tab, ts, collapsed)
+                            notifications.push({ event: 'userCollapse', data: { ts, tab, collapsed, username: opUser } })
+                        } else {
+                            await updateNoteInTab(tab, ts, { u: note.u, starred: note.starred || false, collapsed })
+                            notifications.push({ event: 'toggleCollapse', data: { ts, tab, collapsed, global: true } })
+                        }
+                    }
+                    applied.push(id)
+                } else if (op.type === 'rename') {
+                    const oldTs = String(op.oldTs)
+                    const wantedTs = String(op.newTs)
+                    const index = await loadTabIndex(tab)
+                    if (index.notes[oldTs]) {
+                        const content = await loadNoteContent(tab, oldTs)
+                        if (content !== null) {
+                            let newTs = wantedTs
+                            if (index.notes[newTs]) newTs = await uniqueTs(tab, wantedTs, index)
+                            await saveNoteContent(tab, newTs, content)
+                            index.notes[newTs] = index.notes[oldTs]
+                            delete index.notes[oldTs]
+                            await saveTabIndex(tab, index)
+                            await deleteNoteFile(tab, oldTs)
+                            notifications.push({ event: 'renameNoteTs', data: { tab, oldTs, newTs } })
+                            notesChanged = true
+                            applied.push(id)
+                        } else {
+                            throw new Error(`Missing content for rename ${tab}/${oldTs}`)
+                        }
+                    } else {
+                        applied.push(id)
+                    }
+                }
+            }
+
+            await validateMirrorDataset(getTabs(), new Set(ops.map(op => String(op.tab || '')).filter(Boolean)))
+            await fs.rm(backupRoot, { recursive: true, force: true }).catch(() => {})
+        } catch (error) {
+            if (backupReady) {
+                try {
+                    await fs.rm(TABS_DIR, { recursive: true, force: true })
+                    const backupTabs = path.join(backupRoot, 'tabs')
+                    if (await fs.stat(backupTabs).then(stat => stat.isDirectory()).catch(() => false)) {
+                        await fs.cp(backupTabs, TABS_DIR, { recursive: true })
+                    }
+                    await fs.rm(ACCOUNTS_DIR, { recursive: true, force: true })
+                    const backupAccounts = path.join(backupRoot, 'accounts')
+                    if (await fs.stat(backupAccounts).then(stat => stat.isDirectory()).catch(() => false)) {
+                        await fs.cp(backupAccounts, ACCOUNTS_DIR, { recursive: true })
+                    }
+                } catch {}
+            }
+            ctx.status = 500
+            ctx.body = { error: 'Sync batch rolled back: ' + (error && error.message ? error.message : error), failed: ops.map(op => ({ id: String(op.id || ''), reason: 'batch rolled back' })) }
+            return
+        }
+
+        for (const item of cleanupAttachments) {
+            const index = item.indexOf(':')
+            const type = item.slice(0, index)
+            const id = item.slice(index + 1)
+            await deleteAttachmentAcrossAllTabs(id, type).catch(() => {})
+        }
+        for (const notification of notifications) api.notifyClient('notes', notification.event, notification.data)
+        if (applied.length > 0 && notesChanged) markSyncChanged()
+        peer.lastSeen = Date.now()
+        ctx.status = 200
+        ctx.body = { ok: true, applied, failed: [] }
     }
 
     async function syncUnpairHandler(ctx) {
@@ -6711,10 +7107,6 @@ exports.init = async api => {
                 markSyncChanged()
             }
 
-            if (method === 'GET' && (p === '/~/admin' || p === '/~/admin/')) {
-                return () => injectNotesAdminTab(ctx)
-            }
-
             if (method === 'GET' && p === `${API_BASE}tabs`) {
                 maybeSyncOnAccess()
             }
@@ -6725,11 +7117,10 @@ exports.init = async api => {
                         p === `${ADMIN_API}manage` ||
                         p === `${ADMIN_API}backup-status` ||
                         p === `${ADMIN_API}manage/backup-download`
-                    )) ||
-                    (method === 'POST' && p === `${ADMIN_API}backup`)
+                    ))
                 if (!allowed) {
                     ctx.status = 403
-                    ctx.body = { error: 'Full mirror mode: database management is disabled. Only database backup is available.' }
+                    ctx.body = { error: 'Full mirror mode: database management and local backups are disabled. The master server handles backups.' }
                     return
                 }
             }
@@ -6743,7 +7134,7 @@ exports.init = async api => {
             if (p === `${API_BASE}sync/wait` && method === 'GET') { await syncWaitHandler(ctx); return }
             if (p === `${API_BASE}sync/notify` && method === 'POST') { await syncNotifyHandler(ctx); return }
             if (p === `${API_BASE}sync/push-file` && method === 'POST') { await syncPushFileHandler(ctx); return }
-            if (p === `${API_BASE}sync/apply` && method === 'POST') { await syncApplyHandler(ctx); return }
+            if (p === `${API_BASE}sync/apply` && method === 'POST') { await syncApplyHandlerSafe(ctx); return }
             if (p === `${API_BASE}sync/file` && method === 'GET') { await syncFileHandler(ctx); return }
             if (p === `${API_BASE}sync/unpair` && method === 'POST') { await syncUnpairHandler(ctx); return }
 
