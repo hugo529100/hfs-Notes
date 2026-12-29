@@ -90,13 +90,56 @@
 
     let isGuest = false;
     let currentSnapUser = '';
+    let currentIsAdmin = false;
     let publicTabsList = [];
+
+    async function syncSessionIdentity() {
+        let session = null
+        let ok = false
+        try {
+            if (HFS.apiCall) {
+                session = await HFS.apiCall('refresh_session')
+                ok = true
+            }
+        } catch {}
+        if (!ok) return currentSnapUser
+        const name = session && session.username ? String(session.username) : ''
+        if (name) {
+            currentSnapUser = name
+            currentIsAdmin = session.isAdmin === true || name === 'admin'
+            isGuest = false
+        } else {
+            currentSnapUser = ''
+            currentIsAdmin = false
+            isGuest = true
+        }
+        try {
+            if (HFS.state) {
+                HFS.state.username = name
+                HFS.state.isAdmin = currentIsAdmin
+            }
+        } catch {}
+        return name
+    }
 
     async function checkAccess() {
         try {
-            const res = await fetch('/~/api/notes/check');
-            const data = await res.json();
-            if (!currentSnapUser) isGuest = data.isGuest || false;
+            const res = await fetch('/~/api/notes/check', { cache: 'no-store' })
+            const data = await res.json()
+            if (data.isGuest === false) {
+                isGuest = false
+                await syncSessionIdentity()
+            } else {
+                currentSnapUser = ''
+                currentIsAdmin = false
+                isGuest = true
+                try {
+                    if (HFS.state) {
+                        HFS.state.username = ''
+                        HFS.state.isAdmin = false
+                    }
+                } catch {}
+            }
             publicTabsList = data.publicTabs || [];
             return data.allowed;
         } catch { return false; }
@@ -1897,6 +1940,7 @@ async function uploadFile(file) {
             const snap = HFS.useSnapState();
             const snapUser = snap && snap.username ? String(snap.username) : '';
             currentSnapUser = snapUser;
+            currentIsAdmin = Boolean(snap && (snap.isAdmin === true || snapUser === 'admin'));
             pendingUsernameRef.current = snapUser || 'Guest';
             isGuest = !snapUser;
         } catch {}
@@ -2141,7 +2185,7 @@ async function uploadFile(file) {
                 esRef.current = HFS.getNotifications('notes', (e, data) => {
                     if (!data) return;
                     const currentAccount = pendingUsernameRef.current || 'Guest';
-                    const isRegularAccount = currentAccount !== 'Guest' && currentAccount !== 'admin';
+                    const isRegularAccount = currentAccount !== 'Guest' && !currentIsAdmin;
 
                     if (e === 'tabsReordered') {
                         if (data.tabs && Array.isArray(data.tabs)) {
@@ -4816,13 +4860,24 @@ async function uploadFile(file) {
             checkAccess().then(allowed => {
                 setHasAccess(allowed || publicTabsList.length > 0);
             });
-            const fn = () => setShow(prev => !prev);
-            const closeFn = () => setShow(false);
+            const fn = () => setShow(prev => {
+                const next = !prev
+                if (next) syncSessionIdentity().catch(() => {})
+                return next
+            })
+            const closeFn = () => setShow(false)
+            const focusFn = () => {
+                if (document.visibilityState === 'visible') syncSessionIdentity().catch(() => {})
+            }
             window.addEventListener('toggle-notes', fn);
             window.addEventListener('close-notes', closeFn);
+            window.addEventListener('focus', focusFn);
+            document.addEventListener('visibilitychange', focusFn);
             return () => {
                 window.removeEventListener('toggle-notes', fn);
                 window.removeEventListener('close-notes', closeFn);
+                window.removeEventListener('focus', focusFn);
+                document.removeEventListener('visibilitychange', focusFn);
             };
         }, []);
 

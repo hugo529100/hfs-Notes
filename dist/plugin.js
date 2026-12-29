@@ -1,4 +1,4 @@
-exports.version = 6.2
+exports.version = 6.3
 exports.depend = [{ "repo": "rejetto/thumbnails", "version": 4 }]
 exports.description = "A lightweight, convenient note-taking tool built into HFS with multi-tab support, real-time sync, auto-backup, pagination, TXT export, progressive loading, GIF video thumbnails, and unified temp file management."
 exports.apiRequired = 8.87
@@ -592,12 +592,29 @@ exports.init = async api => {
         return getHfsUsername(ctx)
     }
 
-    function isHfsAdmin(username) {
+    function isHfsAdmin(username, ctx) {
         if (!username) return false
         if (username === 'admin') return true
+        if (ctx) {
+            try {
+                if (typeof api.ctxAdminAccess === 'function' && api.ctxAdminAccess(ctx)) return true
+            } catch {}
+        }
         try {
             const acc = api.getAccount && api.getAccount(username)
-            return !!(acc && acc.admin)
+            if (!acc) return false
+            const seen = new Set()
+            const check = (account) => {
+                if (!account || seen.has(account.username)) return undefined
+                if (account.username) seen.add(account.username)
+                if (account.admin !== undefined) return Boolean(account.admin)
+                for (const group of account.belongs || []) {
+                    const viaGroup = check(api.getAccount(group))
+                    if (viaGroup !== undefined) return viaGroup
+                }
+                return undefined
+            }
+            return check(acc) === true
         } catch {
             return false
         }
@@ -4247,7 +4264,7 @@ exports.init = async api => {
 
         const note = await getNoteWithContent(tab, ts)
         if (!note) { ctx.status = 404; return }
-        if (!isHfsAdmin(username) && note.u !== username) { ctx.status = 403; return }
+        if (!isHfsAdmin(username, ctx) && note.u !== username) { ctx.status = 403; return }
 
         const sanitizedM = sanitizeForDb(m)
         if (!sanitizedM) {
@@ -4367,7 +4384,7 @@ exports.init = async api => {
 
         const note = await getNoteWithContent(tab, ts)
         if (!note) { ctx.status = 404; return }
-        if (!isHfsAdmin(username) && note.u !== username) { ctx.status = 403; return }
+        if (!isHfsAdmin(username, ctx) && note.u !== username) { ctx.status = 403; return }
 
         const newStarred = !(note.starred || false)
         if (ctx.state && ctx.state.notesOffline) {
@@ -4450,7 +4467,7 @@ exports.init = async api => {
 
         const note = await getNoteWithContent(tab, ts)
         if (!note) { ctx.status = 404; return }
-        if (!isHfsAdmin(username) && note.u !== username) { ctx.status = 403; return }
+        if (!isHfsAdmin(username, ctx) && note.u !== username) { ctx.status = 403; return }
 
         if (note.m) {
             const imgIds = extractImageIds(note.m)
